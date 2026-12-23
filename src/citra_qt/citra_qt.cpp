@@ -546,6 +546,16 @@ GMainWindow::GMainWindow(Core::System& system_)
     physical_devices = GetVulkanPhysicalDevices();
 #endif
 
+#ifdef __linux__
+    if (!qEnvironmentVariable("AZAHAR_YW_QA_CONTROL").isEmpty()) {
+        const QString root = QDir::current().canonicalPath();
+        if (Settings::values.use_custom_storage.GetValue() ||
+            !FileUtil::AreUserPathsWithin(root.toStdString())) {
+            LOG_ERROR(Frontend, "QA storage isolation changed before game launch; refusing boot");
+            return;
+        }
+    }
+#endif
     if (!game_path.isEmpty()) {
         BootGame(game_path);
     }
@@ -565,7 +575,8 @@ GMainWindow::GMainWindow(Core::System& system_)
             return QFileInfo(QString::fromStdString(
                        FileUtil::GetUserPath(FileUtil::UserPath::UserDir))).canonicalFilePath() ==
                        root + QStringLiteral("/user") &&
-                   !Settings::values.use_custom_storage.GetValue();
+                   !Settings::values.use_custom_storage.GetValue() &&
+                   FileUtil::AreUserPathsWithin(root.toStdString());
         };
         if (!QFileInfo(root).fileName().startsWith(QStringLiteral("azahar-qa-live-")) ||
             qa_dir != expected || control.canonicalFilePath() != expected ||
@@ -5878,6 +5889,48 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     const bool nvidia_wayland_gl_workaround = ConfigureNvidiaWaylandOpenGL(argc, argv);
 #endif
     QApplication app(argc, argv);
+#ifdef __linux__
+    const QString qa_control = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+    if (!qa_control.isEmpty()) {
+        const QString root = QDir::current().canonicalPath();
+        const QString expected_control = root + QStringLiteral("/.yw-qa-control");
+        const QString user_path = root + QStringLiteral("/user");
+        const QFileInfo root_info(root);
+        const QFileInfo control_info(qa_control);
+        const QFileInfo user_info(user_path);
+        const auto unsafe_permissions = QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+                                        QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                        QFileDevice::WriteOther | QFileDevice::ExeOther;
+        bool valid = root_info.fileName().startsWith(QStringLiteral("azahar-qa-live-")) &&
+                     qa_control == expected_control && control_info.isDir() &&
+                     !control_info.isSymLink() &&
+                     !(control_info.permissions() & unsafe_permissions) && user_info.isDir() &&
+                     !user_info.isSymLink();
+
+        if (valid) {
+            FileUtil::SetUserPath(user_path.toStdString());
+            valid = QFileInfo(QString::fromStdString(
+                                  FileUtil::GetUserPath(FileUtil::UserPath::UserDir)))
+                         .canonicalFilePath() == user_path &&
+                    FileUtil::AreUserPathsWithin(root.toStdString());
+        }
+
+        if (valid) {
+            QSettings qa_settings(user_path + QStringLiteral("/config/qt-config.ini"),
+                                  QSettings::IniFormat);
+            qa_settings.beginGroup(QStringLiteral("Data Storage"));
+            const bool custom_storage =
+                qa_settings.value(QStringLiteral("use_custom_storage"), false).toBool();
+            qa_settings.endGroup();
+            valid = qa_settings.status() == QSettings::NoError && !custom_storage;
+        }
+
+        if (!valid) {
+            qCritical().noquote() << "QA storage isolation rejected before frontend startup";
+            return 1;
+        }
+    }
+#endif
 #if defined(__linux__) && defined(ENABLE_OPENGL)
     if (nvidia_wayland_gl_workaround) {
         qInfo("Azahar: enabled NVIDIA Wayland OpenGL compatibility (QPA: %s)",

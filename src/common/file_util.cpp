@@ -7,6 +7,7 @@
 // Refer to the license.txt file included.
 
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -934,11 +935,16 @@ std::unordered_map<UserPath, std::string> g_default_paths;
 } // namespace
 
 void SetUserPath(const std::string& path) {
+    // SetUserPath may be called again after changing the profile (for example by
+    // portable mode or tests). Rebuild every derived path instead of leaving
+    // entries from the previous profile in the map.
+    g_paths.clear();
+    g_default_paths.clear();
     std::string& user_path = g_paths[UserPath::UserDir];
 
     if (!path.empty() && CreateFullPath(path)) {
         LOG_INFO(Common_Filesystem, "Using {} as the user directory", path);
-        user_path = path;
+        user_path = SanitizePath(path) + DIR_SEP;
         g_paths.emplace(UserPath::ConfigDir, user_path + CONFIG_DIR DIR_SEP);
         g_paths.emplace(UserPath::CacheDir, user_path + CACHE_DIR DIR_SEP);
     } else {
@@ -1034,6 +1040,49 @@ void SetUserPath(const std::string& path) {
     g_paths.emplace(UserPath::StatesDir, user_path + STATES_DIR DIR_SEP);
     g_paths.emplace(UserPath::IconsDir, user_path + ICONS_DIR DIR_SEP);
     g_default_paths = g_paths;
+}
+
+bool AreUserPathsWithin(const std::string& root, std::vector<UserPath>* outside_paths) {
+    namespace fs = std::filesystem;
+
+    std::error_code ec;
+    const fs::path canonical_root = fs::weakly_canonical(root, ec);
+    if (ec) {
+        if (outside_paths) {
+            outside_paths->push_back(UserPath::UserDir);
+        }
+        return false;
+    }
+
+    bool all_within = true;
+    for (const auto& [user_path, value] : g_paths) {
+        if (value.empty()) {
+            continue;
+        }
+
+        ec.clear();
+        const fs::path canonical_path = fs::weakly_canonical(value, ec);
+        bool within = !ec;
+        if (within) {
+            auto root_part = canonical_root.begin();
+            auto path_part = canonical_path.begin();
+            for (; root_part != canonical_root.end() && path_part != canonical_path.end();
+                 ++root_part, ++path_part) {
+                if (*root_part != *path_part) {
+                    break;
+                }
+            }
+            within = root_part == canonical_root.end();
+        }
+
+        if (!within) {
+            all_within = false;
+            if (outside_paths) {
+                outside_paths->push_back(user_path);
+            }
+        }
+    }
+    return all_within;
 }
 
 std::string g_currentRomPath{};

@@ -5,7 +5,9 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -216,6 +218,38 @@ def capture(run, screen, scale, timeout):
     raise TimeoutError("capture not completed; emulator may be paused, stalled or stopped")
 
 
+def is_process_descendant(pid, ancestor):
+    """Confirm that a traced emulator PID belongs to our launched tracer."""
+    current = int(pid)
+    ancestor = int(ancestor)
+    for _ in range(64):
+        try:
+            status = Path(f"/proc/{current}/status").read_text()
+        except OSError:
+            return False
+        match = re.search(r"(?m)^PPid:\s+(\d+)", status)
+        if not match:
+            return False
+        parent = int(match.group(1))
+        if parent == ancestor:
+            return True
+        if parent <= 1 or parent == current:
+            return False
+        current = parent
+    return False
+
+
+def prepare_xdg_directories(run):
+    paths = {
+        "XDG_DATA_HOME": run / "xdg-data",
+        "XDG_CONFIG_HOME": run / "xdg-config",
+        "XDG_CACHE_HOME": run / "xdg-cache",
+    }
+    for path in paths.values():
+        path.mkdir(mode=0o700)
+    return {key: str(path) for key, path in paths.items()}
+
+
 def launch(args):
     seed = args.profile.resolve(strict=True)
     source = seed / "user"
@@ -228,6 +262,8 @@ def launch(args):
     exe = args.exe.resolve(strict=True)
     if not exe.is_file() or not os.access(exe, os.X_OK):
         raise ValueError("executable is not runnable")
+    if (args.renderer or args.resolution) and not args.title_id:
+        raise ValueError("--title-id is required with renderer or resolution overrides")
     fs = subprocess.check_output(["findmnt", "-n", "-o", "FSTYPE", "-T", str(seed.parent)],
                                  text=True).strip()
     if fs in ("tmpfs", "ramfs"):
@@ -237,7 +273,8 @@ def launch(args):
     user = run / "user"
     subprocess.run(["cp", "-a", "--reflink=always", "--", str(source), str(user)], check=True)
     yw_qa.check_tree(user)
-    yw_qa.configure(user)
+    yw_qa.configure(user, title=args.title_id, renderer=args.renderer,
+                    resolution=args.resolution)
     # Do not enable the legacy UDP memory RPC or GDB stub for live control.
     yw_qa.set_ini_section(user / "config" / "qt-config.ini", "Debugging", {
         "enable_rpc_server": "false", r"enable_rpc_server\default": "false",
@@ -245,26 +282,46 @@ def launch(args):
     })
     control = run / ".yw-qa-control"
     control.mkdir(mode=0o700)
-    env = dict(os.environ, HOME=str(run), XDG_DATA_HOME=str(run / "xdg-data"),
-               XDG_CONFIG_HOME=str(run / "xdg-config"), XDG_CACHE_HOME=str(run / "xdg-cache"),
+    env = dict(os.environ, HOME=str(run), **prepare_xdg_directories(run),
                QT_QPA_PLATFORM=args.qt_platform, AZAHAR_YW_QA_CONTROL=str(control),
                AZAHAR_YW_QA_GPU_STATS="1")
     # Preserve X11 auth when HOME is redirected and no explicit XAUTHORITY is set.
     if "XAUTHORITY" not in env and (Path.home() / ".Xauthority").is_file():
         env["XAUTHORITY"] = str(Path.home() / ".Xauthority")
     with (run / "console.log").open("xb") as log:
-        proc = subprocess.Popen([str(exe), "--windowed", str(user / relative)], cwd=run,
+        command = [str(exe), "--windowed", str(user / relative)]
+        if args.trace_files:
+            tracer = shutil.which("strace")
+            if not tracer:
+                raise RuntimeError("--trace-files requires strace")
+            command = [tracer, "-f", "-qq", "-e", "trace=%file", "-o",
+                       str(run / "strace-files.log"), "--", *command]
+        proc = subprocess.Popen(command, cwd=run,
                                 env=env, stdin=subprocess.DEVNULL, stdout=log,
                                 stderr=subprocess.STDOUT, start_new_session=True)
     try:
         # A single status request stays pending until the frontend initializes.
         result = call(run, "status", args.timeout)
-        if not result["ok"] or result.get("pid") != proc.pid or not result.get("active"):
+        emulator_pid = result.get("pid")
+        pid_matches = emulator_pid == proc.pid or (
+            args.trace_files and isinstance(emulator_pid, int) and
+            is_process_descendant(emulator_pid, proc.pid))
+        if not result["ok"] or not pid_matches or not result.get("active"):
             raise RuntimeError(f"live control startup failed: {result}")
         result["run_dir"] = str(run)
+        if args.trace_files:
+            result["strace_log"] = str(run / "strace-files.log")
         return result
     except BaseException:
-        # Only signal the child we launched, never a name or PID supplied by a user.
+        # Only signal this launch; trace mode additionally verifies the emulator's
+        # parent chain before signalling its reported PID.
+        emulator_pid = locals().get("result", {}).get("pid")
+        if (args.trace_files and isinstance(emulator_pid, int) and
+                is_process_descendant(emulator_pid, proc.pid)):
+            try:
+                os.kill(emulator_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
         if proc.poll() is None:
             proc.terminate()
             try:
@@ -284,6 +341,13 @@ def main():
     start.add_argument("--game", required=True)
     start.add_argument("--qt-platform", choices=["wayland", "xcb"], default="wayland")
     start.add_argument("--timeout", type=float, default=120)
+    start.add_argument("--trace-files", action="store_true",
+                       help="trace file syscalls to a private log in the QA run directory")
+    start.add_argument("--renderer", choices=tuple(yw_qa.RENDERERS),
+                       help="renderer override for the disposable clone")
+    start.add_argument("--resolution", type=int, choices=(1, 2, 3),
+                       help="resolution scale override for the disposable clone")
+    start.add_argument("--title-id", help="title ID required for per-title overrides")
     for name in COMMANDS:
         cmd = sub.add_parser(name)
         cmd.add_argument("--run", type=Path, required=True)

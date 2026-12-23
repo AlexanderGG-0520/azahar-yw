@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import sys
 import struct
@@ -25,6 +26,19 @@ class ControlTests(unittest.TestCase):
         self.control.chmod(0o755)
         with self.assertRaises(ValueError):
             azaharctl.control_path(self.run)
+
+    def test_verified_process_ancestry_for_strace_wrapper(self):
+        self.assertTrue(azaharctl.is_process_descendant(os.getpid(), os.getppid()))
+        self.assertFalse(azaharctl.is_process_descendant(os.getpid(), os.getpid()))
+
+    def test_xdg_directories_are_private_and_run_local(self):
+        env = azaharctl.prepare_xdg_directories(self.run)
+        self.assertEqual(set(env), {"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"})
+        for path in env.values():
+            directory = Path(path)
+            self.assertTrue(directory.is_dir())
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(directory.parent, self.run)
 
     def test_timeout_removes_unclaimed_request(self):
         with self.assertRaises(TimeoutError):
