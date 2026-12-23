@@ -18,7 +18,9 @@ import uuid
 
 import yw_qa
 
-COMMANDS = ("status", "pause", "resume", "advance", "stop", "quit", "input-release")
+COMMANDS = ("status", "pause", "resume", "advance", "stop", "quit", "input-release",
+            "movie-record-start", "movie-record-stop", "movie-play-start", "movie-play-stop")
+RESOLUTION_SCALES = range(1, 19)
 BUTTONS = {name: 1 << i for i, name in enumerate(
     ("A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L", "X", "Y"))}
 
@@ -54,6 +56,28 @@ def control_path(run):
     return control
 
 
+def private_movie_path(run, movie, must_exist):
+    run = Path(run).resolve(strict=True)
+    candidate = Path(movie)
+    if not candidate.is_absolute():
+        candidate = run / candidate
+    candidate = Path(os.path.abspath(candidate))
+    if candidate.suffix.lower() != ".ctm" or candidate.is_symlink():
+        raise ValueError("movie must be a non-symlink .ctm inside the QA run")
+    parent = candidate.parent.resolve(strict=True)
+    if (parent != run and run not in parent.parents) or Path(os.path.abspath(candidate.parent)) != parent:
+        raise ValueError("movie parent must be a real directory inside the QA run")
+    if must_exist:
+        if not candidate.is_file():
+            raise ValueError("movie must be an existing regular file")
+        resolved = candidate.resolve(strict=True)
+        if resolved.parent != parent:
+            raise ValueError("movie path resolves through a link")
+    elif candidate.exists():
+        raise ValueError("refusing to overwrite an existing movie")
+    return candidate
+
+
 def call(run, command, timeout=5, fields=None):
     if command not in COMMANDS and command not in ("input", "screenshot", "state-save", "state-load"):
         raise ValueError("unknown command")
@@ -69,7 +93,9 @@ def call(run, command, timeout=5, fields=None):
         allowed = {"input": {"buttons", "circle_x", "circle_y",
                              "touch_x", "touch_y", "touch", "polls"},
                    "screenshot": {"screen", "scale"},
-                   "state-save": {"slot"}, "state-load": {"slot"}}
+                   "state-save": {"slot"}, "state-load": {"slot"},
+                   "movie-record-start": {"movie_path"},
+                   "movie-play-start": {"movie_path"}}
         if command not in allowed or set(fields) != allowed[command]:
             raise ValueError("invalid command fields")
         payload.update(fields)
@@ -250,6 +276,14 @@ def prepare_xdg_directories(run):
     return {key: str(path) for key, path in paths.items()}
 
 
+def build_launch_command(exe, game, movie_record=None):
+    command = [str(exe), "--windowed"]
+    if movie_record is not None:
+        command.extend(("--movie-record", str(movie_record)))
+    command.append(str(game))
+    return command
+
+
 def launch(args):
     seed = args.profile.resolve(strict=True)
     source = seed / "user"
@@ -289,7 +323,8 @@ def launch(args):
     if "XAUTHORITY" not in env and (Path.home() / ".Xauthority").is_file():
         env["XAUTHORITY"] = str(Path.home() / ".Xauthority")
     with (run / "console.log").open("xb") as log:
-        command = [str(exe), "--windowed", str(user / relative)]
+        movie_record = run / "scenario.ctm" if args.movie_record else None
+        command = build_launch_command(exe, user / relative, movie_record)
         if args.trace_files:
             tracer = shutil.which("strace")
             if not tracer:
@@ -345,16 +380,23 @@ def main():
                        help="trace file syscalls to a private log in the QA run directory")
     start.add_argument("--renderer", choices=tuple(yw_qa.RENDERERS),
                        help="renderer override for the disposable clone")
-    start.add_argument("--resolution", type=int, choices=(1, 2, 3),
+    start.add_argument("--resolution", type=int, choices=RESOLUTION_SCALES,
                        help="resolution scale override for the disposable clone")
     start.add_argument("--title-id", help="title ID required for per-title overrides")
+    start.add_argument("--movie-record", action="store_true",
+                       help="start a CTM recording in the private QA run directory")
     for name in COMMANDS:
         cmd = sub.add_parser(name)
         cmd.add_argument("--run", type=Path, required=True)
-        cmd.add_argument("--timeout", type=float, default=30 if name == "advance" else
-                         15 if name in ("quit", "stop") else 5)
+        cmd.add_argument("--timeout", type=float, default=120 if name in (
+                         "movie-record-start", "movie-play-start") else
+                         30 if name == "advance" else 15 if name in (
+                         "quit", "stop", "movie-record-stop", "movie-play-stop") else 5)
         if name == "advance":
             cmd.add_argument("--frames", type=int, default=1)
+        if name in ("movie-record-start", "movie-play-start"):
+            cmd.add_argument("--movie", type=Path, default=Path("scenario.ctm"),
+                             help="CTM path confined to this run directory")
     for name in ("state-save", "state-load"):
         cmd = sub.add_parser(name, help="perform a savestate operation and wait for completion")
         cmd.add_argument("--run", type=Path, required=True)
@@ -421,6 +463,12 @@ def main():
                         samples[0]["surface_cache"], samples[-1]["surface_cache"])
                 except ValueError as error:
                     result.update(ok=False, error=str(error))
+        elif args.command in ("movie-record-start", "movie-play-start"):
+            path = private_movie_path(args.run, args.movie,
+                                      must_exist=args.command == "movie-play-start")
+            relative = path.relative_to(args.run.resolve(strict=True))
+            result = call(args.run, args.command, args.timeout,
+                          {"movie_path": str(relative)})
         else:
             result = call(args.run, args.command, args.timeout)
         print(json.dumps(result, indent=2, allow_nan=False))

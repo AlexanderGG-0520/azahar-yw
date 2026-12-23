@@ -40,6 +40,51 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
             self.assertEqual(directory.parent, self.run)
 
+    def test_recording_command_stays_in_run_and_preserves_game_argument(self):
+        executable = Path("/build/azahar")
+        game = self.run / "user" / "game.app"
+        movie = self.run / "scenario.ctm"
+        command = azaharctl.build_launch_command(executable, game, movie)
+        self.assertEqual(command, [str(executable), "--windowed", "--movie-record",
+                                   str(movie), str(game)])
+        self.assertEqual(Path(command[command.index("--movie-record") + 1]),
+                         azaharctl.private_movie_path(self.run, "scenario.ctm",
+                                                      must_exist=False))
+        self.assertEqual(azaharctl.build_launch_command(executable, game),
+                         [str(executable), "--windowed", str(game)])
+        self.assertIn(6, azaharctl.RESOLUTION_SCALES)
+
+    def test_movie_paths_are_confined_and_recording_never_overwrites(self):
+        path = azaharctl.private_movie_path(self.run, "scenario.ctm", must_exist=False)
+        self.assertEqual(path, self.run / "scenario.ctm")
+        path.write_bytes(b"ctm")
+        self.assertEqual(azaharctl.private_movie_path(
+            self.run, "scenario.ctm", must_exist=True), path)
+        with self.assertRaisesRegex(ValueError, "overwrite"):
+            azaharctl.private_movie_path(self.run, "scenario.ctm", must_exist=False)
+        with self.assertRaisesRegex(ValueError, "inside"):
+            azaharctl.private_movie_path(self.run, "../outside.ctm", must_exist=False)
+
+    def test_movie_paths_reject_symlinks_and_non_ctm_files(self):
+        target = self.run / "target.ctm"
+        target.write_bytes(b"ctm")
+        link = self.run / "linked.ctm"
+        link.symlink_to(target)
+        with self.assertRaisesRegex(ValueError, "non-symlink"):
+            azaharctl.private_movie_path(self.run, link.name, must_exist=True)
+        with self.assertRaisesRegex(ValueError, "non-symlink"):
+            azaharctl.private_movie_path(self.run, "movie.bin", must_exist=False)
+
+    def test_movie_control_payload_is_explicit(self):
+        with patch.object(azaharctl, "call", return_value={"ok": True}) as call:
+            result = azaharctl.call(self.run, "movie-record-start", 1,
+                                    {"movie_path": "scenario.ctm"})
+        self.assertTrue(result["ok"])
+        self.assertEqual(call.call_args.args[1], "movie-record-start")
+        self.assertEqual(call.call_args.args[3], {"movie_path": "scenario.ctm"})
+        with self.assertRaisesRegex(ValueError, "invalid command fields"):
+            azaharctl.call(self.run, "movie-play-start", 1, {"movie_path": "x.ctm", "x": 1})
+
     def test_timeout_removes_unclaimed_request(self):
         with self.assertRaises(TimeoutError):
             azaharctl.call(self.run, "pause", .1)

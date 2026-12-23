@@ -143,13 +143,24 @@ python3 tools/azaharctl.py telemetry --run /absolute/path/to/azahar-qa-live-... 
 python3 tools/azaharctl.py pause --run /absolute/path/to/azahar-qa-live-...
 python3 tools/azaharctl.py advance --run /absolute/path/to/azahar-qa-live-...
 python3 tools/azaharctl.py resume --run /absolute/path/to/azahar-qa-live-...
+python3 tools/azaharctl.py movie-record-start --run /absolute/path/to/azahar-qa-live-... --movie scenario.ctm
+python3 tools/azaharctl.py movie-record-stop --run /absolute/path/to/azahar-qa-live-...
+python3 tools/azaharctl.py movie-play-start --run /absolute/path/to/azahar-qa-live-... --movie scenario.ctm
+python3 tools/azaharctl.py movie-play-stop --run /absolute/path/to/azahar-qa-live-...
 python3 tools/azaharctl.py quit --run /absolute/path/to/azahar-qa-live-...
 ```
 
 All commands emit JSON. `advance` waits for the next confirmed paused frame boundary. Do not send concurrent mutations or retry a timed-out
 mutation automatically; a claimed request may still execute. `stop` stops
 the game without closing the frontend; `quit` requests graceful shutdown.
-Movie recording/playback and video dumping have restrictions on live controls.
+Movie paths must be `.ctm` files inside the returned run directory. Movie mode,
+current position and total position are included in `status`. Starting and
+stopping a movie waits for a frame boundary. Stopping a recording saves and
+validates the CTM before replying. Quit and stop remain blocked until the movie
+is closed. Pad/touch input is permitted during recording and becomes part of
+the CTM; screenshots are available for setup inspection. External input remains
+blocked during playback. Do not capture screenshots during timed benchmark runs.
+Video dumping has restrictions on live controls.
 Modal dialogs may prevent commands from executing. Telemetry is the cached
 status-bar sample (roughly one second), not per-frame presentation timestamps.
 RSS is read from Linux procfs by the client; GPU time measures CPU-side GPU
@@ -203,7 +214,8 @@ automatically retry timed-out mutations. `input-release` cancels the pending
 sample and schedules a neutral sample for the next HID update.
 
 The override is host-only and cleared during system shutdown/state reload.
-It is not available during movie playback/recording or Artic controller use.
+It is available during movie recording so automation input is captured in the
+CTM, but not during playback or Artic controller use.
 Motion sensors, C-stick and ZL/ZR are not implemented. Do not use simultaneous
 physical input while testing. Use CTM for replayable fixed workloads;
 live input is intended for exploratory offline QA.

@@ -47,3 +47,10 @@ TEST_CASE("QA HID rejects invalid samples and supports early release", "[core][q
     input.Clear();
     REQUIRE_FALSE(input.Consume().has_value());
 }
+
+TEST_CASE("QA HID input is retained while recording and blocked during movie playback",
+          "[core][qa][input]") {
+    REQUIRE_FALSE(Core::QAInput::ShouldClear(false, false)); // none or recording
+    REQUIRE(Core::QAInput::ShouldClear(true, false));        // playing or finished
+    REQUIRE(Core::QAInput::ShouldClear(false, true));        // Artic controller owns HID
+}

@@ -13,6 +13,10 @@ namespace Core {
 // Host-only, per-system input override. Not part of the guest save state.
 class QAInput {
 public:
+    static constexpr bool ShouldClear(bool movie_playback, bool artic_controller_ready) {
+        return movie_playback || artic_controller_ready;
+    }
+
     struct Sample {
         u32 buttons{};
         s16 circle_x{};

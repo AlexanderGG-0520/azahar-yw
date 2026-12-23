@@ -149,9 +149,11 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
 
     using namespace Settings::NativeButton;
 
-    if (system.qa_input.Pending() &&
-        (system.Movie().GetPlayMode() != Core::Movie::PlayMode::None ||
-         (artic_controller.get() && artic_controller->IsReady()))) {
+    const auto movie_mode = system.Movie().GetPlayMode();
+    const bool movie_playback = movie_mode == Core::Movie::PlayMode::Playing ||
+                                movie_mode == Core::Movie::PlayMode::MovieFinished;
+    const bool artic_ready = artic_controller.get() && artic_controller->IsReady();
+    if (system.qa_input.Pending() && Core::QAInput::ShouldClear(movie_playback, artic_ready)) {
         system.qa_input.Clear();
     }
     const auto qa = system.qa_input.Consume();

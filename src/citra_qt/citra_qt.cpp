@@ -586,7 +586,7 @@ GMainWindow::GMainWindow(Core::System& system_)
         } else {
             auto* timer = new QTimer(this);
             timer->setInterval(100);
-            connect(timer, &QTimer::timeout, this, [this, timer, qa_dir, is_isolated] {
+            connect(timer, &QTimer::timeout, this, [this, timer, qa_dir, is_isolated, root] {
                 const QDir dir(qa_dir);
                 static const QRegularExpression valid_name(
                     QStringLiteral("^[a-f0-9]{32}\\.request\\.json$"));
@@ -658,6 +658,18 @@ GMainWindow::GMainWindow(Core::System& system_)
                         result.insert(QStringLiteral("frame_waiting"), active && frame.waiting_at_frame);
                         result.insert(QStringLiteral("frame_boundary"),
                                       QString::number(static_cast<qulonglong>(frame.boundary)));
+                        const auto movie_mode = movie.GetPlayMode();
+                        const QString movie_mode_name =
+                            movie_mode == Core::Movie::PlayMode::Recording ? QStringLiteral("recording") :
+                            movie_mode == Core::Movie::PlayMode::Playing ? QStringLiteral("playing") :
+                            movie_mode == Core::Movie::PlayMode::MovieFinished ? QStringLiteral("finished") :
+                            QStringLiteral("none");
+                        result.insert(QStringLiteral("movie"), QJsonObject{
+                            {QStringLiteral("mode"), movie_mode_name},
+                            {QStringLiteral("position"),
+                             QString::number(static_cast<qulonglong>(movie.GetCurrentInputIndex()))},
+                            {QStringLiteral("total"),
+                             QString::number(static_cast<qulonglong>(movie.GetTotalInputCount()))}});
                         const char* phase = "idle";
                         switch (state.phase) {
                         case Core::QAStateRequest::Phase::Pending: phase = "pending"; break;
@@ -697,6 +709,135 @@ GMainWindow::GMainWindow(Core::System& system_)
                         error = QStringLiteral("frontend busy");
                     } else if (system.qa_state.Pending()) {
                         error = QStringLiteral("savestate operation pending");
+                    } else if (command == QStringLiteral("movie-record-start") ||
+                               command == QStringLiteral("movie-play-start")) {
+                        const QString requested_path = object.value(QStringLiteral("movie_path")).toString();
+                        const bool recording = command == QStringLiteral("movie-record-start");
+                        QFileInfo movie_info(requested_path);
+                        const QString movie_path = movie_info.isAbsolute()
+                                                       ? QDir::cleanPath(requested_path)
+                                                       : QDir::cleanPath(QDir(root).filePath(requested_path));
+                        const QFileInfo normalized_info(movie_path);
+                        const QString parent = QFileInfo(normalized_info.absolutePath()).canonicalFilePath();
+                        const QString root_prefix = root + QLatin1Char('/');
+                        const bool parent_is_private = (parent == root || parent.startsWith(root_prefix)) &&
+                                                       parent == QDir::cleanPath(normalized_info.absolutePath());
+                        const bool valid_extension = movie_path.endsWith(QStringLiteral(".ctm"), Qt::CaseInsensitive);
+                        if (!active || !system.IsPoweredOn()) {
+                            error = QStringLiteral("no active game");
+                        } else if (movie.GetPlayMode() != Core::Movie::PlayMode::None ||
+                                   movie_record_on_start || movie_playback_on_start) {
+                            error = QStringLiteral("movie operation already active");
+                        } else if (system.qa_input.Pending() || system.qa_state.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending QA operation");
+                        } else if (!valid_extension || !parent_is_private || parent.isEmpty() ||
+                                   !QFileInfo(parent).isDir() || normalized_info.isSymLink()) {
+                            error = QStringLiteral("movie path must be inside the isolated run and end in .ctm");
+                        } else if (recording && normalized_info.exists()) {
+                            error = QStringLiteral("refusing to overwrite an existing movie");
+                        } else if (!recording &&
+                                   (!normalized_info.isFile() || normalized_info.isSymLink())) {
+                            error = QStringLiteral("movie file is missing or unsafe");
+                        } else {
+                            const auto metadata = recording ? Core::Movie::MovieMetadata{} :
+                                movie.GetMovieMetadata(movie_path.toStdString());
+                            u64 current_program_id{};
+                            const auto loader_status = system.GetAppLoader().ReadProgramId(current_program_id);
+                            if (!recording &&
+                                (movie.ValidateMovie(movie_path.toStdString()) !=
+                                     Core::Movie::ValidationResult::OK ||
+                                 loader_status != Loader::ResultStatus::Success ||
+                                 metadata.program_id != current_program_id)) {
+                                error = QStringLiteral("movie validation or title ID mismatch");
+                            } else if (loader_status != Loader::ResultStatus::Success) {
+                                error = QStringLiteral("unable to identify active game title");
+                            } else {
+                                const bool was_running = emu_thread->IsRunning();
+                                const bool was_paused = system.frame_limiter.IsFrameAdvancing();
+                                if (was_running && !was_paused) {
+                                    OnPauseGame();
+                                }
+                                const auto deadline = std::chrono::steady_clock::now() +
+                                                      std::chrono::seconds(2);
+                                while (was_running &&
+                                       !system.frame_limiter.GetFrameAdvanceState().waiting_at_frame &&
+                                       std::chrono::steady_clock::now() < deadline) {
+                                    QThread::msleep(1);
+                                }
+                                if (was_running &&
+                                    !system.frame_limiter.GetFrameAdvanceState().waiting_at_frame) {
+                                    if (!was_paused) OnResumeGame(false);
+                                    error = QStringLiteral("could not reach a safe movie frame boundary");
+                                } else if (recording) {
+                                    movie.PrepareForRecording();
+                                    movie.StartRecording(movie_path.toStdString(), "Azahar QA");
+                                    qa_movie_control_active = true;
+                                    qa_movie_path = movie_path;
+                                    result.insert(QStringLiteral("started"), true);
+                                    if (was_running && !was_paused) OnResumeGame(false);
+                                } else {
+                                    movie.PrepareForPlayback(movie_path.toStdString());
+                                    movie.StartPlayback(movie_path.toStdString());
+                                    if (movie.GetPlayMode() != Core::Movie::PlayMode::Playing) {
+                                        error = QStringLiteral("movie playback did not start");
+                                    } else {
+                                        qa_movie_control_active = true;
+                                        qa_movie_path = movie_path;
+                                        result.insert(QStringLiteral("started"), true);
+                                    }
+                                    if (was_running && !was_paused) OnResumeGame(false);
+                                }
+                            }
+                        }
+                    } else if (command == QStringLiteral("movie-record-stop") ||
+                               command == QStringLiteral("movie-play-stop")) {
+                        const bool recording = command == QStringLiteral("movie-record-stop");
+                        const auto mode = movie.GetPlayMode();
+                        if ((recording && mode != Core::Movie::PlayMode::Recording) ||
+                            (!recording && mode != Core::Movie::PlayMode::Playing &&
+                             mode != Core::Movie::PlayMode::MovieFinished)) {
+                            error = QStringLiteral("movie is not in the requested mode");
+                        } else if (!active || !emu_thread) {
+                            error = QStringLiteral("no active emulation thread");
+                        } else {
+                            const bool was_running = emu_thread->IsRunning();
+                            const bool was_paused = system.frame_limiter.IsFrameAdvancing();
+                            if (was_running && !was_paused) {
+                                OnPauseGame();
+                            }
+                            if (was_running) {
+                                const auto deadline = std::chrono::steady_clock::now() +
+                                                      std::chrono::seconds(2);
+                                while (!system.frame_limiter.GetFrameAdvanceState().waiting_at_frame &&
+                                       std::chrono::steady_clock::now() < deadline) {
+                                    QThread::msleep(1);
+                                }
+                                if (!system.frame_limiter.GetFrameAdvanceState().waiting_at_frame) {
+                                    if (!was_paused) OnResumeGame(false);
+                                    error = QStringLiteral("could not reach a safe movie frame boundary");
+                                }
+                            }
+                            if (error.isEmpty()) {
+                                const QString saved_path = qa_movie_path;
+                                movie.Shutdown();
+                                qa_movie_control_active = false;
+                                qa_movie_path.clear();
+                                if (recording && movie.ValidateMovie(saved_path.toStdString()) !=
+                                                     Core::Movie::ValidationResult::OK) {
+                                    error = QStringLiteral("saved movie failed validation");
+                                } else {
+                                    result.insert(QStringLiteral("stopped"), true);
+                                    result.insert(QStringLiteral("mode"), recording
+                                                       ? QStringLiteral("recording")
+                                                       : QStringLiteral("playing"));
+                                    result.insert(QStringLiteral("movie_path"), saved_path);
+                                }
+                                if (was_running && !was_paused) {
+                                    OnResumeGame(false);
+                                }
+                            }
+                        }
                     } else if (command == QStringLiteral("quit") ||
                                command == QStringLiteral("stop")) {
                         if (movie.GetPlayMode() != Core::Movie::PlayMode::None) {
@@ -712,8 +853,12 @@ GMainWindow::GMainWindow(Core::System& system_)
                         }
                     } else if (!active || !system.IsPoweredOn()) {
                         error = QStringLiteral("no active game");
-                    } else if (movie.GetPlayMode() != Core::Movie::PlayMode::None) {
-                        error = QStringLiteral("live controls unavailable during movie playback/recording");
+                    } else if (movie.GetPlayMode() != Core::Movie::PlayMode::None &&
+                               !(movie.GetPlayMode() == Core::Movie::PlayMode::Recording &&
+                                 (command == QStringLiteral("input") ||
+                                  command == QStringLiteral("input-release") ||
+                                  command == QStringLiteral("screenshot")))) {
+                        error = QStringLiteral("command unavailable during movie playback/recording");
                     } else if (command == QStringLiteral("state-save") ||
                                command == QStringLiteral("state-load")) {
                         const int slot = object.value(QStringLiteral("slot")).toInt(-1);
@@ -2364,6 +2509,24 @@ void GMainWindow::BootGame(const QString& filename) {
     // Set everything up
     if (movie_record_on_start) {
         movie.StartRecording(movie_record_path.toStdString(), movie_record_author.toStdString());
+        const QString qa_control = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+        const QString root = QDir::current().canonicalPath();
+        const QString expected_control = root + QStringLiteral("/.yw-qa-control");
+        const QFileInfo control_info(qa_control);
+        const QFileInfo movie_info(movie_record_path);
+        const QString movie_parent =
+            QFileInfo(movie_info.absolutePath()).canonicalFilePath();
+        if (movie.GetPlayMode() == Core::Movie::PlayMode::Recording &&
+            qa_control == expected_control && control_info.isDir() &&
+            !control_info.isSymLink() && movie_parent == root &&
+            !movie_info.exists() && !movie_info.isSymLink() &&
+            movie_record_path.endsWith(QStringLiteral(".ctm"), Qt::CaseInsensitive)) {
+            // azaharctl can stop startup recordings through the same private API as
+            // recordings started after boot. Keep the validated path before the CLI
+            // startup arguments are cleared below.
+            qa_movie_path = QDir::cleanPath(movie_info.absoluteFilePath());
+            qa_movie_control_active = true;
+        }
         movie_record_on_start = false;
         movie_record_path.clear();
         movie_record_author.clear();
@@ -5385,6 +5548,9 @@ void GMainWindow::OpenPerGameConfiguration(u64 title_id, const QString& file_nam
 
 void GMainWindow::OnMoviePlaybackCompleted() {
     OnPauseGame();
+    if (qa_movie_control_active) {
+        return;
+    }
     if (QCoreApplication::arguments().contains(QStringLiteral("--qa-exit-after-movie"))) {
         // The movie callback is delivered via BlockingQueuedConnection from the emulation thread.
         // Defer shutdown until this slot returns, otherwise waiting for that thread deadlocks.
