@@ -2533,6 +2533,23 @@ void GMainWindow::BootGame(const QString& filename) {
     }
     if (movie_playback_on_start) {
         movie.StartPlayback(movie_playback_path.toStdString());
+        if (movie.GetPlayMode() == Core::Movie::PlayMode::Playing) {
+            const QString qa_control = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+            const QString root = QDir::current().canonicalPath();
+            const QString expected_control = root + QStringLiteral("/.yw-qa-control");
+            const QFileInfo control_info(qa_control);
+            const QFileInfo movie_info(movie_playback_path);
+            const QString movie_parent = QFileInfo(movie_info.absolutePath()).canonicalFilePath();
+            if (qa_control == expected_control && control_info.isDir() &&
+                !control_info.isSymLink() && movie_parent == root && movie_info.isFile() &&
+                !movie_info.isSymLink() &&
+                movie_playback_path.endsWith(QStringLiteral(".ctm"), Qt::CaseInsensitive)) {
+                // Keep CLI startup playback under the same modal-free completion path as
+                // azaharctl-started playback, so status, screenshots and quit remain usable.
+                qa_movie_path = QDir::cleanPath(movie_info.absoluteFilePath());
+                qa_movie_control_active = true;
+            }
+        }
         movie_playback_on_start = false;
         movie_playback_path.clear();
     }
