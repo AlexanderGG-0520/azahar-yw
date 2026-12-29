@@ -345,3 +345,13 @@ comparison. Missing telemetry is reported as null rather than zero.
 Software rendering does not have this hardware rasterizer-cache telemetry.
 No performance gain is established until the same workload is measured
 on both builds.
+
+## HOME handoff diagnostics
+
+Verbose HOME handoff `INFO` and supplemental `DEBUG` records are disabled by
+default. To enable them for a focused diagnostic run, set
+`AZAHAR_YW_QA_HOME_HANDOFF_TRACE=1` in the environment before starting Azahar.
+The setting is read once per process. It does not change HOME transition or
+compatibility behavior. Important `CRITICAL` reports for invalid waits and GPU
+ownership conflicts remain enabled regardless of this setting. Do not enable
+the verbose trace during timed performance runs.

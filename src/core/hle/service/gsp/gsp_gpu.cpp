@@ -14,6 +14,7 @@
 #include "core/core.h"
 #include "core/core_timing.h"
 #include "core/hle/ipc_helpers.h"
+#include "core/hle/home_handoff_trace.h"
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/kernel/shared_page.h"
 #include "core/hle/result.h"
@@ -913,12 +914,14 @@ Result GSP_GPU::AcquireGpuRight(const Kernel::HLERequestContext& ctx,
                                 bool blocking) {
     const auto session_data = GetSessionData(ctx.Session());
 
-    LOG_INFO(Service_GSP,
-             "[HOME-HANDOFF] AcquireGpuRight request: pid={} title={:016X} session_thread={} "
-             "client_thread={} holder_session_thread={} holder_client_thread={} blocking={} flag={:08X}",
-             process->process_id, process->codeset->program_id, session_data->thread_id,
-             ctx.ClientThread()->thread_id, thread_id_with_rights, active_client_thread_id, blocking,
-             flag);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        LOG_INFO(Service_GSP,
+                 "[HOME-HANDOFF] AcquireGpuRight request: pid={} title={:016X} session_thread={} "
+                 "client_thread={} holder_session_thread={} holder_client_thread={} blocking={} flag={:08X}",
+                 process->process_id, process->codeset->program_id, session_data->thread_id,
+                 ctx.ClientThread()->thread_id, thread_id_with_rights, active_client_thread_id,
+                 blocking, flag);
+    }
 
     bool right_eye_disable_allow =
         Common::Hacks::hack_manager.GetHackAllowMode(Common::Hacks::HackType::RIGHT_EYE_DISABLE,
@@ -1003,13 +1006,15 @@ void GSP_GPU::ReleaseRight(Kernel::HLERequestContext& ctx) {
 
     const SessionData* session_data = GetSessionData(ctx.Session());
     const auto process = ctx.ClientThread()->owner_process.lock();
-    LOG_INFO(Service_GSP,
-             "[HOME-HANDOFF] ReleaseRight request: pid={} title={:016X} session_thread={} "
-             "client_thread={} holder_session_thread={} holder_client_thread={}",
-             process ? process->process_id : 0,
-             process && process->codeset ? process->codeset->program_id : 0,
-             session_data->thread_id, ctx.ClientThread()->thread_id, thread_id_with_rights,
-             active_client_thread_id);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        LOG_INFO(Service_GSP,
+                 "[HOME-HANDOFF] ReleaseRight request: pid={} title={:016X} session_thread={} "
+                 "client_thread={} holder_session_thread={} holder_client_thread={}",
+                 process ? process->process_id : 0,
+                 process && process->codeset ? process->codeset->program_id : 0,
+                 session_data->thread_id, ctx.ClientThread()->thread_id, thread_id_with_rights,
+                 active_client_thread_id);
+    }
 
     // Success even if wrong thread calls this function.
     ReleaseRight(session_data);
@@ -1017,10 +1022,12 @@ void GSP_GPU::ReleaseRight(Kernel::HLERequestContext& ctx) {
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(ResultSuccess);
 
-    LOG_INFO(Service_GSP,
-             "[HOME-HANDOFF] ReleaseRight complete: session_thread={} new_holder_session_thread={} "
-             "new_holder_client_thread={}",
-             session_data->thread_id, thread_id_with_rights, active_client_thread_id);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        LOG_INFO(Service_GSP,
+                 "[HOME-HANDOFF] ReleaseRight complete: session_thread={} new_holder_session_thread={} "
+                 "new_holder_client_thread={}",
+                 session_data->thread_id, thread_id_with_rights, active_client_thread_id);
+    }
 }
 
 void GSP_GPU::StoreDataCache(Kernel::HLERequestContext& ctx) {

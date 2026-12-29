@@ -18,6 +18,7 @@
 #include "core/core.h"
 #include "core/hle/kernel/event.h"
 #include "core/hle/kernel/handle_table.h"
+#include "core/hle/home_handoff_trace.h"
 #include "core/hle/kernel/hle_ipc.h"
 #include "core/hle/kernel/ipc_debugger/recorder.h"
 #include "core/hle/kernel/kernel.h"
@@ -353,13 +354,15 @@ Result HLERequestContext::WriteToOutgoingCommandBuffer(u32_le* dst_cmdbuf,
 
     if (CommandID() == 0x2 && session && session->GetName().starts_with("APT:") &&
         header.normal_params_size == 1 && header.translate_params_size == 3) {
-        LOG_INFO(Kernel_SVC,
-                 "[HOME-HANDOFF] APT Initialize reply translated: session={} pid={} "
-                 "title={:016X} descriptor=0x{:08X} notification_handle=0x{:08X} "
-                 "resume_handle=0x{:08X}",
-                 session->GetName(), dst_process.process_id,
-                 dst_process.codeset ? dst_process.codeset->program_id : 0, dst_cmdbuf[2],
-                 dst_cmdbuf[3], dst_cmdbuf[4]);
+        if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+            LOG_INFO(Kernel_SVC,
+                     "[HOME-HANDOFF] APT Initialize reply translated: session={} pid={} "
+                     "title={:016X} descriptor=0x{:08X} notification_handle=0x{:08X} "
+                     "resume_handle=0x{:08X}",
+                     session->GetName(), dst_process.process_id,
+                     dst_process.codeset ? dst_process.codeset->program_id : 0, dst_cmdbuf[2],
+                     dst_cmdbuf[3], dst_cmdbuf[4]);
+        }
     }
 
     if (should_record) {
