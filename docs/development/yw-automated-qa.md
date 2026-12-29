@@ -75,6 +75,15 @@ presentation timing and screenshot assertions are follow-up work. Logical
 surface cache counters are available below. Use the same recording and initial profile for repeated comparisons; report cold/warm cache
 conditions separately. No ROM or save data belongs in CI.
 
+For opt-in Vulkan profiling, set `AZAHAR_YW_QA_FRAME_PROFILE=1` in the isolated
+run environment. The renderer writes `qa-vulkan-stage-profile.csv`, and Vulkan
+Scheduler writes `qa-vulkan-scheduler-profile.csv` when the renderer shuts down.
+Scheduler durations are host-side intervals: queue-submit time is CPU time spent
+inside the submit call, and semaphore/fence wait time is CPU blocking time. They
+are not GPU execution timestamps or display presentation intervals. Profiling
+adds clock reads and sample collection, so keep these traces separate from normal
+performance trials.
+
 ## Renderer/resolution matrix
 
 ```sh

@@ -159,6 +159,7 @@ RendererVulkan::~RendererVulkan() {
     scheduler.Finish();
     main_present_window.WaitPresent();
     device.waitIdle();
+    scheduler.WriteQaProfile();
 
     device.destroyShaderModule(present_vertex_shader);
     for (u32 i = 0; i < PRESENT_PIPELINES; i++) {
@@ -1197,6 +1198,9 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
 
 void RendererVulkan::SwapBuffers() {
     const bool profile_vulkan_stages = SurfaceFrameProfileEnabled();
+    if (profile_vulkan_stages) {
+        scheduler.SetQaProfileFrame(current_frame);
+    }
     system.perf_stats->StartSwap();
     screenRendered = false;
 #ifndef ANDROID
