@@ -38,7 +38,7 @@ public:
     std::optional<std::pair<u64, Shader* const>> UseFixedGeometryShader(
         const Pica::RegsInternal& regs);
 
-    GraphicsPipeline* GetPipeline(const PipelineInfo& info);
+    GraphicsPipeline* GetPipeline(const PipelineInfo& info, bool* cache_hit = nullptr);
 
     u64 GetProgramID() const {
         return title_id;

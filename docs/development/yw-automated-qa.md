@@ -77,7 +77,12 @@ conditions separately. No ROM or save data belongs in CI.
 
 For opt-in Vulkan profiling, set `AZAHAR_YW_QA_FRAME_PROFILE=1` in the isolated
 run environment. The renderer writes `qa-vulkan-stage-profile.csv`, and Vulkan
-Scheduler writes `qa-vulkan-scheduler-profile.csv` when the renderer shuts down.
+Scheduler writes `qa-vulkan-scheduler-profile.csv` and
+`qa-vulkan-pipeline-profile.csv` when the renderer shuts down. Pipeline events
+include object-cache lookup results, build-task enqueue/start/completion,
+shader-ready waits, Vulkan pipeline creation calls, and bind-side `WaitDone()`.
+Shader source transformation, GLSL-to-SPIR-V compilation, module creation, and
+pipeline-cache file load/save are recorded when those paths execute.
 Scheduler durations are host-side intervals: queue-submit time is CPU time spent
 inside the submit call, and semaphore/fence wait time is CPU blocking time. They
 are not GPU execution timestamps or display presentation intervals. Profiling

@@ -98,6 +98,14 @@ public:
         }
     }
 
+    [[nodiscard]] bool QaProfileEnabled() const {
+        return qa_profile_enabled;
+    }
+
+    [[nodiscard]] s32 QaProfileFrame() const {
+        return qa_profile_frame;
+    }
+
     /// Writes the opt-in scheduler trace after rendering has stopped.
     void WriteQaProfile() const;
 

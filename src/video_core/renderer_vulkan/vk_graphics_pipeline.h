@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <string_view>
+
 #include "common/hash.h"
 #include "common/thread_worker.h"
 #include "video_core/pica/regs_pipeline.h"
@@ -44,6 +46,12 @@ private:
 } // namespace Common
 
 namespace Vulkan {
+
+bool PipelineQaProfileEnabled();
+u64 PipelineQaProfileNowNs();
+void RecordPipelineQaProfile(s32 frame, u64 pipeline_id, std::string_view event, u64 start_ns,
+                             u64 end_ns, u64 value = 0);
+void WritePipelineQaProfile();
 
 class Instance;
 class RenderManager;
@@ -319,9 +327,9 @@ public:
                               Common::ThreadWorker* worker);
     ~GraphicsPipeline();
 
-    bool TryBuild(bool wait_built);
+    bool TryBuild(bool wait_built, s32 frame);
 
-    bool Build(bool fail_on_compile_required = false);
+    bool Build(bool fail_on_compile_required, s32 frame);
 
     [[nodiscard]] vk::Pipeline Handle() const noexcept {
         return *pipeline;

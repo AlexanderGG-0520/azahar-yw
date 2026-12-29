@@ -148,6 +148,7 @@ PipelineCache::~PipelineCache() {
     pipeline_workers.WaitForRequests();
     shader_workers.WaitForRequests();
     SaveDriverPipelineDiskCache();
+    WritePipelineQaProfile();
 }
 
 void PipelineCache::LoadCache(const std::atomic_bool& stop_loading,
@@ -190,6 +191,7 @@ void PipelineCache::SwitchCache(u64 title_id, const std::atomic_bool& stop_loadi
 void PipelineCache::LoadDriverPipelineDiskCache(
     const std::atomic_bool& stop_loading, const VideoCore::DiskResourceLoadCallback& callback) {
     vk::PipelineCacheCreateInfo cache_info{};
+    const s32 qa_frame = scheduler.QaProfileFrame();
 
     if (callback) {
         callback(VideoCore::LoadCallbackStage::Build, 0, 1, "Driver Pipeline Cache");
@@ -197,6 +199,9 @@ void PipelineCache::LoadDriverPipelineDiskCache(
 
     auto load_cache = [this, &cache_info, &callback](bool allow_fallback) {
         const vk::Device device = instance.GetDevice();
+        const u64 create_size = cache_info.initialDataSize;
+        const u64 create_start =
+            PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
         try {
             driver_pipeline_cache = device.createPipelineCacheUnique(cache_info);
         } catch (const vk::SystemError& err) {
@@ -212,6 +217,11 @@ void PipelineCache::LoadDriverPipelineDiskCache(
                               err.what());
                 }
             }
+        }
+        if (PipelineQaProfileEnabled()) {
+            RecordPipelineQaProfile(scheduler.QaProfileFrame(), 0, "driver_cache_create",
+                                    create_start, PipelineQaProfileNowNs(),
+                                    create_size);
         }
         if (callback) {
             callback(VideoCore::LoadCallbackStage::Build, 1, 1, "Driver Pipeline Cache");
@@ -236,11 +246,16 @@ void PipelineCache::LoadDriverPipelineDiskCache(
     FileUtil::IOFile cache_file{cache_file_path, "rb"};
 
     if (!cache_file.IsOpen()) {
+        if (PipelineQaProfileEnabled()) {
+            const u64 now = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(qa_frame, 0, "driver_cache_file_miss", now, now);
+        }
         LOG_INFO(Render_Vulkan, "No pipeline cache found for title_id={:016X}", program_id);
         load_cache(false);
         return;
     }
 
+    const u64 file_read_start = PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
     const u64 cache_file_size = cache_file.GetSize();
     cache_data.resize(cache_file_size);
 
@@ -248,6 +263,10 @@ void PipelineCache::LoadDriverPipelineDiskCache(
         LOG_ERROR(Render_Vulkan, "Error reading pipeline cache");
         load_cache(false);
         return;
+    }
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(qa_frame, 0, "driver_cache_file_read", file_read_start,
+                                PipelineQaProfileNowNs(), cache_file_size);
     }
 
     if (!IsCacheValid(cache_data)) {
@@ -263,6 +282,10 @@ void PipelineCache::LoadDriverPipelineDiskCache(
 
     cache_info.initialDataSize = cache_file_size;
     cache_info.pInitialData = cache_data.data();
+    if (PipelineQaProfileEnabled()) {
+        const u64 now = PipelineQaProfileNowNs();
+        RecordPipelineQaProfile(qa_frame, 0, "driver_cache_file_hit", now, now, cache_file_size);
+    }
     load_cache(true);
 }
 
@@ -281,6 +304,7 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     const auto cache_file_path =
         fmt::format("{}{:016X}-{:X}{:X}.bin", cache_dir, program_id, vendor_id, device_id);
 
+    const u64 save_start = PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
     FileUtil::IOFile cache_file{cache_file_path, "wb"};
     if (!cache_file.IsOpen()) {
         LOG_ERROR(Render_Vulkan, "Unable to open pipeline cache for writing");
@@ -292,6 +316,10 @@ void PipelineCache::SaveDriverPipelineDiskCache() {
     if (cache_file.WriteBytes(cache_data.data(), cache_data.size()) != cache_data.size()) {
         LOG_ERROR(Render_Vulkan, "Error during pipeline cache write");
         return;
+    }
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(scheduler.QaProfileFrame(), 0, "driver_cache_file_save",
+                                save_start, PipelineQaProfileNowNs(), cache_data.size());
     }
 }
 
@@ -370,14 +398,26 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
         info.state.shader_ids[i] = shader_hashes[i];
     }
 
-    GraphicsPipeline* const pipeline = curr_disk_cache->GetPipeline(info);
-    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built)) {
+    const s32 qa_frame = scheduler.QaProfileFrame();
+    const u64 pipeline_id = info.Hash();
+    const bool qa_profile_enabled = scheduler.QaProfileEnabled();
+    const u64 lookup_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
+    bool cache_hit{};
+    GraphicsPipeline* const pipeline = curr_disk_cache->GetPipeline(info, &cache_hit);
+    if (qa_profile_enabled) {
+        const u64 lookup_end = PipelineQaProfileNowNs();
+        RecordPipelineQaProfile(qa_frame, pipeline_id,
+                                cache_hit ? "pipeline_object_cache_hit"
+                                          : "pipeline_object_cache_miss",
+                                lookup_start, lookup_end, pipeline->IsDone());
+    }
+    if (!pipeline->IsDone() && !pipeline->TryBuild(wait_built, qa_frame)) {
         return false;
     }
 
     const bool is_dirty = scheduler.IsStateDirty(StateFlags::Pipeline);
     const bool pipeline_dirty = (current_pipeline != pipeline) || is_dirty;
-    scheduler.Record([this, is_dirty, pipeline_dirty, pipeline,
+    scheduler.Record([this, is_dirty, pipeline_dirty, pipeline, pipeline_id, qa_frame,
                       current_dynamic = current_info.dynamic_info, dynamic = info.dynamic_info,
                       descriptor_sets = bound_descriptor_sets, offsets = offsets,
                       current_rasterization = current_info.state.rasterization,
@@ -480,7 +520,13 @@ bool PipelineCache::BindPipeline(PipelineInfo& info, bool wait_built) {
 
         if (pipeline_dirty) {
             if (!pipeline->IsDone()) {
+                const u64 wait_start =
+                    scheduler.QaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
                 pipeline->WaitDone();
+                if (scheduler.QaProfileEnabled()) {
+                    RecordPipelineQaProfile(qa_frame, pipeline_id, "bind_wait_done", wait_start,
+                                            PipelineQaProfileNowNs());
+                }
             }
             cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
         }

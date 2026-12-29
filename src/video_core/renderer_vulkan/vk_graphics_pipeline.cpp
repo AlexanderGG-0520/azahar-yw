@@ -3,9 +3,18 @@
 // Refer to the license.txt file included.
 
 #include <boost/container/static_vector.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <mutex>
+#include <sstream>
+#include <string_view>
+#include <vector>
 
 #include "common/alignment.h"
 #include "common/hash.h"
+#include "common/file_util.h"
+#include "common/logging/log.h"
 #include "common/microprofile.h"
 #include "video_core/renderer_vulkan/pica_to_vk.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -14,6 +23,76 @@
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 
 namespace Vulkan {
+
+namespace {
+
+struct PipelineQaSample {
+    s32 frame;
+    u64 pipeline_id;
+    u64 start_ns;
+    u64 duration_ns;
+    u64 value;
+    std::string_view event;
+};
+
+std::mutex pipeline_qa_mutex;
+std::vector<PipelineQaSample> pipeline_qa_samples;
+
+} // namespace
+
+bool PipelineQaProfileEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("AZAHAR_YW_QA_FRAME_PROFILE");
+        return value && std::string_view{value} == "1";
+    }();
+    return enabled;
+}
+
+u64 PipelineQaProfileNowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+void RecordPipelineQaProfile(s32 frame, u64 pipeline_id, std::string_view event, u64 start_ns,
+                             u64 end_ns, u64 value) {
+    if (!PipelineQaProfileEnabled()) {
+        return;
+    }
+    std::scoped_lock lock{pipeline_qa_mutex};
+    pipeline_qa_samples.push_back({frame, pipeline_id, start_ns, end_ns - start_ns, value, event});
+}
+
+void WritePipelineQaProfile() {
+    if (!PipelineQaProfileEnabled()) {
+        return;
+    }
+    std::vector<PipelineQaSample> samples;
+    {
+        std::scoped_lock lock{pipeline_qa_mutex};
+        samples = pipeline_qa_samples;
+        pipeline_qa_samples.clear();
+    }
+    if (samples.empty()) {
+        return;
+    }
+    std::stable_sort(samples.begin(), samples.end(), [](const auto& left, const auto& right) {
+        return left.start_ns < right.start_ns;
+    });
+    std::ostringstream stream;
+    stream << "renderer_frame,pipeline_id,event,start_ns,duration_ns,value\n";
+    for (const auto& sample : samples) {
+        stream << sample.frame << ',' << std::hex << sample.pipeline_id << std::dec << ','
+               << sample.event << ',' << sample.start_ns << ',' << sample.duration_ns << ','
+               << sample.value << '\n';
+    }
+    FileUtil::IOFile file(FileUtil::GetUserPath(FileUtil::UserPath::LogDir) +
+                              "/qa-vulkan-pipeline-profile.csv",
+                          "w");
+    if (!file.WriteString(stream.str())) {
+        LOG_WARNING(Render_Vulkan, "Could not write opt-in QA Vulkan pipeline profile");
+    }
+}
 
 MICROPROFILE_DEFINE(Vulkan_Pipeline, "Vulkan", "Pipeline Building", MP_RGB(0, 192, 32));
 
@@ -81,10 +160,21 @@ GraphicsPipeline::GraphicsPipeline(const Instance& instance_, RenderManager& ren
 
 GraphicsPipeline::~GraphicsPipeline() = default;
 
-bool GraphicsPipeline::TryBuild(bool wait_built) {
+bool GraphicsPipeline::TryBuild(bool wait_built, s32 frame) {
+    const u64 pipeline_id = info.Hash();
+    const u64 request_time = PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(frame, pipeline_id, "build_request", request_time, request_time,
+                                wait_built);
+    }
     // The pipeline is currently being compiled. We can either wait for it
     // or skip the draw.
     if (is_pending) {
+        if (PipelineQaProfileEnabled()) {
+            const u64 now = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(frame, pipeline_id, "build_already_pending", now, now,
+                                    wait_built);
+        }
         return wait_built;
     }
 
@@ -92,22 +182,46 @@ bool GraphicsPipeline::TryBuild(bool wait_built) {
     const bool shaders_pending = std::any_of(
         stages.begin(), stages.end(), [](Shader* shader) { return shader && !shader->IsDone(); });
     if (!wait_built && shaders_pending) {
+        if (PipelineQaProfileEnabled()) {
+            const u64 now = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(frame, pipeline_id, "build_deferred_shader_pending", now,
+                                    now);
+        }
         return false;
     }
 
     // Ask the driver if it can give us the pipeline quickly.
-    if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported() && Build(true)) {
+    if (!shaders_pending && instance.IsPipelineCreationCacheControlSupported() &&
+        Build(true, frame)) {
         return true;
     }
 
     // Fallback to (a)synchronous compilation
-    worker->QueueWork([this] { Build(); });
+    const u64 enqueue_time = PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(frame, pipeline_id, "build_task_enqueue", enqueue_time,
+                                enqueue_time, shaders_pending);
+    }
+    worker->QueueWork([this, frame, pipeline_id, enqueue_time] {
+        if (PipelineQaProfileEnabled()) {
+            const u64 start_time = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(frame, pipeline_id, "build_worker_queue_delay", enqueue_time,
+                                    start_time);
+        }
+        Build(false, frame);
+    });
     is_pending = true;
     return wait_built;
 }
 
-bool GraphicsPipeline::Build(bool fail_on_compile_required) {
+bool GraphicsPipeline::Build(bool fail_on_compile_required, s32 frame) {
     MICROPROFILE_SCOPE(Vulkan_Pipeline);
+    const u64 pipeline_id = info.Hash();
+    const u64 build_start = PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(frame, pipeline_id, "build_cpu_prepare_start", build_start,
+                                build_start);
+    }
 
     const u32 stride_alignment = instance.GetMinVertexStrideAlignment();
     std::array<vk::VertexInputBindingDescription, MAX_VERTEX_BINDINGS> bindings;
@@ -255,7 +369,15 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
             continue;
         }
 
-        shader->WaitDone();
+        if (PipelineQaProfileEnabled()) {
+            const u64 wait_start = PipelineQaProfileNowNs();
+            shader->WaitDone();
+            const u64 wait_end = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(frame, pipeline_id, "build_shader_ready_wait", wait_start,
+                                    wait_end, i);
+        } else {
+            shader->WaitDone();
+        }
         shader_stages[shader_count++] = vk::PipelineShaderStageCreateInfo{
             .stage = MakeShaderStage(i),
             .module = shader->Handle(),
@@ -284,16 +406,29 @@ bool GraphicsPipeline::Build(bool fail_on_compile_required) {
         pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequiredEXT;
     }
 
+    const u64 create_start = PipelineQaProfileEnabled() ? PipelineQaProfileNowNs() : 0;
     auto result = instance.GetDevice().createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(frame, pipeline_id, "vk_create_graphics_pipeline", create_start,
+                                PipelineQaProfileNowNs(), result.result == vk::Result::eSuccess);
+    }
     if (result.result == vk::Result::eSuccess) {
         pipeline = std::move(result.value);
     } else if (result.result == vk::Result::eErrorPipelineCompileRequiredEXT) {
+        if (PipelineQaProfileEnabled()) {
+            RecordPipelineQaProfile(frame, pipeline_id, "build_compile_required", create_start,
+                                    PipelineQaProfileNowNs());
+        }
         return false;
     } else {
         UNREACHABLE_MSG("Graphics pipeline creation failed!");
     }
 
     MarkDone();
+    if (PipelineQaProfileEnabled()) {
+        RecordPipelineQaProfile(frame, pipeline_id, "build_complete", build_start,
+                                PipelineQaProfileNowNs());
+    }
     return true;
 }
 
