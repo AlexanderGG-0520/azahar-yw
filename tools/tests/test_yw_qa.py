@@ -195,7 +195,8 @@ class QaTests(unittest.TestCase):
     def test_surface_delta(self):
         first = self.surface_sample()
         last = self.surface_sample(frame=160, new_surfaces=12, recycled_surfaces=13,
-                                   match_hits=108, match_misses=12, pending_surfaces=4)
+                                   match_hits=108, match_misses=12, pending_surfaces=4,
+                                   gc_time_ns=1000, lookup_time_ns=5000)
         result = qa.surface_delta(first, last)
         self.assertEqual(result["renderer_frames"], 60)
         self.assertEqual(result["delta"]["new_surfaces"], 2)
@@ -203,6 +204,8 @@ class QaTests(unittest.TestCase):
         self.assertAlmostEqual(result["recycle_hit_rate"], .8)
         self.assertAlmostEqual(result["match_hit_rate"], .9)
         self.assertEqual(result["pending_end"], 4)
+        self.assertEqual(result["delta"]["gc_time_ns"], 1000)
+        self.assertEqual(result["delta"]["lookup_time_ns"], 5000)
         self.assertIsNone(qa.surface_delta(first, first)["recycle_hit_rate"])
         with self.assertRaises(ValueError):
             qa.surface_delta(first, self.surface_sample(generation=2))

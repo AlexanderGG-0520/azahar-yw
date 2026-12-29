@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <vector>
 #include "common/common_types.h"
 #include "core/frontend/framebuffer_layout.h"
 #include "video_core/rasterizer_interface.h"
@@ -102,6 +104,7 @@ public:
     }
 
     bool SurfaceTelemetryEnabled() const { return surface_telemetry_enabled; }
+    bool SurfaceFrameProfileEnabled() const { return surface_frame_profile_enabled; }
     void PublishSurfaceTelemetry(const SurfaceCacheCounters& counters);
 
     /// Returns true if a screenshot is being processed
@@ -122,8 +125,16 @@ protected:
     s32 current_frame = 0;  /// Current frame, should be set by the renderer
 
 private:
+    struct SurfaceFrameProfileSample {
+        u64 frame;
+        s64 monotonic_ns;
+        SurfaceCacheCounters counters;
+    };
+
     bool surface_telemetry_enabled{};
+    bool surface_frame_profile_enabled{};
     u64 surface_telemetry_generation{};
+    std::vector<SurfaceFrameProfileSample> surface_frame_profile;
 };
 
 } // namespace VideoCore

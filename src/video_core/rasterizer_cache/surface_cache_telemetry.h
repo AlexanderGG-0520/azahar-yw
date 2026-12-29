@@ -22,6 +22,8 @@ struct SurfaceCacheCounters {
     u64 gc_retained_young{};
     u64 match_hits{};
     u64 match_misses{};
+    u64 gc_time_ns{};
+    u64 lookup_time_ns{};
 
     void UpdatePending(u64 count) {
         pending_surfaces = count;

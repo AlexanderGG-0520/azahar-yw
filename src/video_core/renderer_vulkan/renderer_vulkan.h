@@ -4,6 +4,9 @@
 
 #pragma once
 
+#include <string_view>
+#include <vector>
+
 #include "common/common_types.h"
 #include "common/math_util.h"
 #include "video_core/renderer_base.h"
@@ -86,6 +89,13 @@ public:
     void TryPresent(int timeout_ms, bool is_secondary) override {}
 
 private:
+    struct QaVulkanStageSample {
+        s32 frame;
+        s64 monotonic_ns;
+        u64 duration_ns;
+        std::string_view stage;
+    };
+
     void ReloadPipeline(Settings::StereoRenderOption render_3d);
     void CompileShaders();
     void BuildLayouts();
@@ -114,6 +124,7 @@ private:
                                 float h, Layout::DisplayOrientation orientation);
 
     void ApplySecondLayerOpacity(float alpha);
+    void RecordQaVulkanStage(std::string_view stage, u64 start_ns, u64 end_ns);
 
     void DrawCursor(const Layout::FramebufferLayout& layout);
 
@@ -157,6 +168,7 @@ private:
     bool secondaryWindowEnabled;
     bool screenRendered;
     u64 previous_frame_tick{};
+    std::vector<QaVulkanStageSample> qa_vulkan_stage_profile;
 };
 
 } // namespace Vulkan

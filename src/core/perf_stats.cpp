@@ -4,14 +4,18 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <iomanip>
 #include <iterator>
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 #include "common/file_util.h"
+#include "common/logging/log.h"
 #include "common/settings.h"
 #include "core/core_timing.h"
 #include "core/perf_stats.h"
@@ -31,23 +35,44 @@ namespace Core {
 
 bool PerfStats::game_frames_updated = true;
 
-PerfStats::PerfStats(u64 title_id) : title_id(title_id) {}
+PerfStats::PerfStats(u64 title_id) : title_id(title_id) {
+    const char* opt_in = std::getenv("AZAHAR_YW_QA_FRAME_PROFILE");
+    qa_frame_profile_enabled = opt_in && std::string_view{opt_in} == "1";
+}
 
 PerfStats::~PerfStats() {
-    if (!Settings::values.record_frame_times || title_id == 0 || current_index <= IgnoreFrames) {
+    if (title_id == 0) {
         return;
     }
 
-    const std::time_t t = std::time(nullptr);
-    std::ostringstream stream;
-    std::copy(perf_history.begin() + IgnoreFrames, perf_history.begin() + current_index,
-              std::ostream_iterator<double>(stream, "\n"));
     const std::string& path = FileUtil::GetUserPath(FileUtil::UserPath::LogDir);
-    // %F Date format expanded is "%Y-%m-%d"
-    const std::string filename =
-        fmt::format("{}/{:%F-%H-%M}_{:016X}.csv", path, *std::localtime(&t), title_id);
-    FileUtil::IOFile file(filename, "w");
-    file.WriteString(stream.str());
+    if (Settings::values.record_frame_times && current_index > IgnoreFrames) {
+        const std::time_t t = std::time(nullptr);
+        std::ostringstream stream;
+        std::copy(perf_history.begin() + IgnoreFrames, perf_history.begin() + current_index,
+                  std::ostream_iterator<double>(stream, "\n"));
+        // %F Date format expanded is "%Y-%m-%d"
+        const std::string filename =
+            fmt::format("{}/{:%F-%H-%M}_{:016X}.csv", path, *std::localtime(&t), title_id);
+        FileUtil::IOFile file(filename, "w");
+        file.WriteString(stream.str());
+    }
+
+    if (qa_frame_profile_enabled && !qa_frame_samples.empty()) {
+        std::ostringstream stream;
+        stream << "system_frame,monotonic_ns,processing_ms,svc_ms,ipc_ms,gsp_cpu_ms,swap_wall_ms,"
+                  "remaining_ms\n"
+               << std::setprecision(12);
+        for (const auto& sample : qa_frame_samples) {
+            stream << sample.frame << ',' << sample.monotonic_ns << ',' << sample.processing_ms
+                   << ',' << sample.svc_ms << ',' << sample.ipc_ms << ',' << sample.gsp_cpu_ms
+                   << ',' << sample.swap_wall_ms << ',' << sample.remaining_ms << '\n';
+        }
+        FileUtil::IOFile file(fmt::format("{}/qa-frame-profile.csv", path), "w");
+        if (!file.WriteString(stream.str())) {
+            LOG_WARNING(Core, "Could not write opt-in QA frame profile");
+        }
+    }
 }
 
 void PerfStats::BeginSVCProcessing() {
@@ -100,6 +125,36 @@ void PerfStats::EndSystemFrame() {
     accumulated_frametime += frame_time;
     last_system_frame_time = frame_time;
     system_frames += 1;
+
+    if (qa_frame_profile_enabled) {
+        const auto interval_delta = [](Clock::duration current, Clock::duration previous) {
+            // GetAndResetStats resets the cumulative telemetry counters about once per second.
+            return current >= previous ? current - previous : current;
+        };
+        const auto svc_time = interval_delta(accumulated_svc_time, qa_profile_prev_svc_time);
+        const auto ipc_time = interval_delta(accumulated_ipc_time, qa_profile_prev_ipc_time);
+        const auto gpu_time = interval_delta(accumulated_gpu_time, qa_profile_prev_gpu_time);
+        const auto swap_time = interval_delta(accumulated_swap_time, qa_profile_prev_swap_time);
+        qa_frame_samples.push_back({
+            .frame = qa_frame_index++,
+            .monotonic_ns = duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count(),
+            .processing_ms = duration_cast<DoubleSecs>(frame_time).count() * 1000.0,
+            .svc_ms = duration_cast<DoubleSecs>(svc_time).count() * 1000.0,
+            .ipc_ms = duration_cast<DoubleSecs>(ipc_time).count() * 1000.0,
+            .gsp_cpu_ms = duration_cast<DoubleSecs>(gpu_time).count() * 1000.0,
+            .swap_wall_ms = duration_cast<DoubleSecs>(swap_time).count() * 1000.0,
+            .remaining_ms =
+                duration_cast<DoubleSecs>(frame_time - svc_time - ipc_time - gpu_time - swap_time)
+                    .count() *
+                1000.0,
+        });
+        qa_profile_prev_svc_time = accumulated_svc_time;
+        qa_profile_prev_ipc_time = accumulated_ipc_time;
+        qa_profile_prev_gpu_time = accumulated_gpu_time;
+        qa_profile_prev_swap_time = accumulated_swap_time;
+    }
 
     // TODO: Track previous frame times in a less stupid way. -OS
     previous_previous_frame_length = previous_frame_length;

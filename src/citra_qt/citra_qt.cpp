@@ -650,7 +650,9 @@ GMainWindow::GMainWindow(Core::System& system_)
                                 {QStringLiteral("gc_retained_in_use"), number(c.gc_retained_in_use)},
                                 {QStringLiteral("gc_retained_young"), number(c.gc_retained_young)},
                                 {QStringLiteral("match_hits"), number(c.match_hits)},
-                                {QStringLiteral("match_misses"), number(c.match_misses)}});
+                                {QStringLiteral("match_misses"), number(c.match_misses)},
+                                {QStringLiteral("gc_time_ns"), number(c.gc_time_ns)},
+                                {QStringLiteral("lookup_time_ns"), number(c.lookup_time_ns)}});
                         }
                         const auto frame = system.frame_limiter.GetFrameAdvanceState();
                         const auto state = system.qa_state.Get();

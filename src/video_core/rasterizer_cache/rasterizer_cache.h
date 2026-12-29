@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <type_traits>
 #include <boost/container/small_vector.hpp>
 #include <boost/range/iterator_range.hpp>
@@ -146,6 +147,9 @@ void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
 
 template <class T>
 void RasterizerCache<T>::RunGarbageCollector() {
+    const bool profile = renderer.SurfaceFrameProfileEnabled();
+    const auto profile_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const u64 resource_free_tick = runtime.GetResourceFreeTick();
     const u64 current_frame = static_cast<u64>(renderer.GetCurrentFrame());
     const bool measure = renderer.SurfaceTelemetryEnabled();
@@ -172,6 +176,12 @@ void RasterizerCache<T>::RunGarbageCollector() {
     }
     if (measure) {
         telemetry.UpdatePending(sentenced.size());
+    }
+    if (profile) {
+        telemetry.gc_time_ns +=
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - profile_start)
+                                 .count());
     }
 }
 
@@ -919,6 +929,9 @@ template <class T>
 template <MatchFlags find_flags>
 SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch match_scale_type,
                                         std::optional<SurfaceInterval> validate_interval) {
+    const bool profile = renderer.SurfaceFrameProfileEnabled();
+    const auto profile_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     SurfaceId match_id{};
     bool match_valid = false;
     u32 match_scale = 0;
@@ -1021,6 +1034,12 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
         } else {
             ++telemetry.match_misses;
         }
+    }
+    if (profile) {
+        telemetry.lookup_time_ns +=
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - profile_start)
+                                 .count());
     }
     return match_id;
 }

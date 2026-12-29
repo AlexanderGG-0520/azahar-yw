@@ -149,7 +149,8 @@ def rss_kib(pid):
 SURFACE_COUNTERS = ("new_surfaces", "recycled_surfaces", "custom_replacements",
                     "sentenced_surfaces", "gc_erased_surfaces", "pending_surfaces",
                     "peak_pending_surfaces", "gc_passes", "gc_retained_in_use",
-                    "gc_retained_young", "match_hits", "match_misses")
+                    "gc_retained_young", "match_hits", "match_misses", "gc_time_ns",
+                    "lookup_time_ns")
 SURFACE_FIELDS = ("generation", "frame") + SURFACE_COUNTERS
 SURFACE_CUMULATIVE = tuple(k for k in SURFACE_COUNTERS
                            if k not in ("pending_surfaces", "peak_pending_surfaces"))
