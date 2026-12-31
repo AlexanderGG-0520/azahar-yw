@@ -61,6 +61,10 @@ public:
         return extent;
     }
 
+    vk::PresentModeKHR GetPresentMode() const {
+        return present_mode;
+    }
+
     [[nodiscard]] vk::Semaphore GetImageAcquiredSemaphore() const {
         return image_acquired[frame_index];
     }

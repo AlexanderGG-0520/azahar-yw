@@ -85,6 +85,29 @@ class ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid command fields"):
             azaharctl.call(self.run, "movie-play-start", 1, {"movie_path": "x.ctm", "x": 1})
 
+    def test_home_menu_regions_map_to_system_region_indices(self):
+        self.assertEqual(azaharctl.HOME_MENU_REGIONS["jpn"], 0)
+        self.assertEqual(azaharctl.HOME_MENU_REGIONS["twn"], 6)
+
+    def test_home_menu_control_payload_is_explicit(self):
+        with patch.object(azaharctl, "call", return_value={"ok": True}) as call:
+            result = azaharctl.call(self.run, "boot-home-menu", 1, {"region": 0})
+        self.assertTrue(result["ok"])
+        self.assertEqual(call.call_args.args[1], "boot-home-menu")
+        self.assertEqual(call.call_args.args[3], {"region": 0})
+        with self.assertRaisesRegex(ValueError, "invalid command fields"):
+            azaharctl.call(self.run, "boot-home-menu", 1, {"region": 0, "path": "x"})
+
+    def test_fullscreen_control_payload_is_explicit(self):
+        with patch.object(azaharctl, "call", return_value={"ok": True}) as call:
+            result = azaharctl.call(self.run, "fullscreen-set", 1, {"enabled": True})
+        self.assertTrue(result["ok"])
+        self.assertEqual(call.call_args.args[1], "fullscreen-set")
+        self.assertEqual(call.call_args.args[3], {"enabled": True})
+        with self.assertRaisesRegex(ValueError, "invalid command fields"):
+            azaharctl.call(self.run, "fullscreen-set", 1,
+                           {"enabled": True, "toggle": True})
+
     def test_timeout_removes_unclaimed_request(self):
         with self.assertRaises(TimeoutError):
             azaharctl.call(self.run, "pause", .1)

@@ -89,6 +89,12 @@ are not GPU execution timestamps or display presentation intervals. Profiling
 adds clock reads and sample collection, so keep these traces separate from normal
 performance trials.
 
+For focused fullscreen troubleshooting, set `AZAHAR_YW_QA_SWAPCHAIN_TRACE=1`
+before launching the isolated process. Vulkan logs each swapchain recreation
+with its cause, requested and effective extent, VSync state and selected present
+mode. No records after the initial resize means that no further recreation was
+observed; it does not measure physical display presentation or pixel brightness.
+
 ## Renderer/resolution matrix
 
 ```sh
@@ -161,6 +167,8 @@ python3 tools/azaharctl.py movie-record-start --run /absolute/path/to/azahar-qa-
 python3 tools/azaharctl.py movie-record-stop --run /absolute/path/to/azahar-qa-live-...
 python3 tools/azaharctl.py movie-play-start --run /absolute/path/to/azahar-qa-live-... --movie scenario.ctm
 python3 tools/azaharctl.py movie-play-stop --run /absolute/path/to/azahar-qa-live-...
+python3 tools/azaharctl.py fullscreen-set --run /absolute/path/to/azahar-qa-live-... --enable
+python3 tools/azaharctl.py fullscreen-set --run /absolute/path/to/azahar-qa-live-... --disable
 python3 tools/azaharctl.py quit --run /absolute/path/to/azahar-qa-live-...
 ```
 
@@ -175,6 +183,11 @@ is closed. Pad/touch input is permitted during recording and becomes part of
 the CTM; screenshots are available for setup inspection. External input remains
 blocked during playback. Do not capture screenshots during timed benchmark runs.
 Video dumping has restrictions on live controls.
+
+`fullscreen-set` asks Qt to show or restore the active render window and reports
+the request result. `status` reports Qt's fullscreen flag and logical window
+size. These values verify window-manager state only; they cannot establish what
+the compositor physically presented or whether the display visibly flickered.
 Modal dialogs may prevent commands from executing. Telemetry is the cached
 status-bar sample (roughly one second), not per-frame presentation timestamps.
 RSS is read from Linux procfs by the client; GPU time measures CPU-side GPU
@@ -306,6 +319,18 @@ compatible build and settings. A failed deserialization may require a fresh
 run; do not automatically retry. The existing frontend may display an error
 dialog after load failure. Do not interrupt a state write or run concurrent
 mutations. Savestates can require substantial RAM and disk space.
+
+## Booting the system HOME Menu
+
+`azaharctl boot-home-menu --run "$run" --region jpn` invokes the existing Qt
+File → Boot Home Menu action for an installed regional system title. Supported
+regions are `jpn`, `usa`, `eur`, `aus`, `chn`, `kor`, and `twn`. The command
+requires an active isolated run, installed HOME Menu content, and no pending
+input, screenshot, movie, or savestate operation. It boots the HOME Menu system
+title; it does not synthesize the handheld HOME button or preserve a suspended
+game. To return, select the game in HOME and start it. Confirm the resulting
+screen and title state separately because the frontend status title can remain
+the HOME Menu title while the game launches through APT.
 
 State completion is tracked independently of the guest serialized data.
 The state ticket survives the internal shutdown/reinitialization during

@@ -19,8 +19,11 @@ import uuid
 import yw_qa
 
 COMMANDS = ("status", "pause", "resume", "advance", "stop", "quit", "input-release",
-            "movie-record-start", "movie-record-stop", "movie-play-start", "movie-play-stop")
+            "movie-record-start", "movie-record-stop", "movie-play-start", "movie-play-stop",
+            "boot-home-menu", "fullscreen-set")
 RESOLUTION_SCALES = range(1, 19)
+HOME_MENU_REGIONS = {name: index for index, name in enumerate(
+    ("jpn", "usa", "eur", "aus", "chn", "kor", "twn"))}
 BUTTONS = {name: 1 << i for i, name in enumerate(
     ("A", "B", "SELECT", "START", "RIGHT", "LEFT", "UP", "DOWN", "R", "L", "X", "Y"))}
 
@@ -95,7 +98,9 @@ def call(run, command, timeout=5, fields=None):
                    "screenshot": {"screen", "scale"},
                    "state-save": {"slot"}, "state-load": {"slot"},
                    "movie-record-start": {"movie_path"},
-                   "movie-play-start": {"movie_path"}}
+                   "movie-play-start": {"movie_path"},
+                   "boot-home-menu": {"region"},
+                   "fullscreen-set": {"enabled"}}
         if command not in allowed or set(fields) != allowed[command]:
             raise ValueError("invalid command fields")
         payload.update(fields)
@@ -397,6 +402,13 @@ def main():
         if name in ("movie-record-start", "movie-play-start"):
             cmd.add_argument("--movie", type=Path, default=Path("scenario.ctm"),
                              help="CTM path confined to this run directory")
+        if name == "boot-home-menu":
+            cmd.add_argument("--region", choices=tuple(HOME_MENU_REGIONS), required=True,
+                             help="installed HOME Menu region")
+        if name == "fullscreen-set":
+            mode = cmd.add_mutually_exclusive_group(required=True)
+            mode.add_argument("--enable", dest="enabled", action="store_true")
+            mode.add_argument("--disable", dest="enabled", action="store_false")
     for name in ("state-save", "state-load"):
         cmd = sub.add_parser(name, help="perform a savestate operation and wait for completion")
         cmd.add_argument("--run", type=Path, required=True)
@@ -469,6 +481,11 @@ def main():
             relative = path.relative_to(args.run.resolve(strict=True))
             result = call(args.run, args.command, args.timeout,
                           {"movie_path": str(relative)})
+        elif args.command == "boot-home-menu":
+            result = call(args.run, args.command, args.timeout,
+                          {"region": HOME_MENU_REGIONS[args.region]})
+        elif args.command == "fullscreen-set":
+            result = call(args.run, args.command, args.timeout, {"enabled": args.enabled})
         else:
             result = call(args.run, args.command, args.timeout)
         print(json.dumps(result, indent=2, allow_nan=False))

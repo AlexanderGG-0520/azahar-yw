@@ -630,6 +630,16 @@ GMainWindow::GMainWindow(Core::System& system_)
                                       static_cast<double>(QCoreApplication::applicationPid()));
                         result.insert(QStringLiteral("active"), active);
                         result.insert(QStringLiteral("input_pending"), system.qa_input.Pending()); 
+                        const QWidget* const qa_render_window =
+                            ui->action_Single_Window_Mode->isChecked()
+                                ? static_cast<const QWidget*>(this)
+                                : static_cast<const QWidget*>(render_window);
+                        result.insert(QStringLiteral("fullscreen_enabled"),
+                                      ui->action_Fullscreen->isChecked());
+                        result.insert(QStringLiteral("fullscreen_actual"),
+                                      qa_render_window->isFullScreen());
+                        result.insert(QStringLiteral("window_width"), qa_render_window->width());
+                        result.insert(QStringLiteral("window_height"), qa_render_window->height());
                         const auto gpu_sample = system.qa_surface_cache.Read();
                         if (active && gpu_sample.available) {
                             const auto& c = gpu_sample.counters;
@@ -879,6 +889,50 @@ GMainWindow::GMainWindow(Core::System& system_)
                                           QString::number(static_cast<qulonglong>(*id)));
                         } else {
                             error = QStringLiteral("unable to queue savestate");
+                        }
+                    } else if (command == QStringLiteral("fullscreen-set")) {
+                        const QJsonValue enabled_value = object.value(QStringLiteral("enabled"));
+                        if (!enabled_value.isBool()) {
+                            error = QStringLiteral("fullscreen enabled must be a boolean");
+                        } else if (!active || !system.IsPoweredOn()) {
+                            error = QStringLiteral("no active game");
+                        } else if (system.qa_input.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending input or capture to finish");
+                        } else {
+                            const bool enabled = enabled_value.toBool();
+                            if (ui->action_Fullscreen->isChecked() != enabled) {
+                                ui->action_Fullscreen->setChecked(enabled);
+                                enabled ? ShowFullscreen() : HideFullscreen();
+                            }
+                            result.insert(QStringLiteral("requested"), enabled);
+                            result.insert(QStringLiteral("fullscreen_actual"),
+                                          (ui->action_Single_Window_Mode->isChecked()
+                                               ? static_cast<QWidget*>(this)
+                                               : render_window)
+                                              ->isFullScreen());
+                        }
+                    } else if (command == QStringLiteral("boot-home-menu")) {
+                        const int region = object.value(QStringLiteral("region")).toInt(-1);
+                        if (region < 0 || region >= static_cast<int>(Core::NUM_SYSTEM_TITLE_REGIONS)) {
+                            error = QStringLiteral("invalid HOME Menu region");
+                        } else if (system.qa_input.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending input or capture to finish");
+                        } else {
+                            const auto home_menu_path = Core::GetHomeMenuNcchPath(
+                                static_cast<u32>(region));
+                            if (home_menu_path.empty() || !FileUtil::Exists(home_menu_path)) {
+                                error = QStringLiteral("HOME Menu content is unavailable for region");
+                            } else {
+                                OnMenuBootHomeMenu(static_cast<u32>(region));
+                                result.insert(QStringLiteral("started"), true);
+                                result.insert(QStringLiteral("region"), region);
+                                result.insert(QStringLiteral("title_id"),
+                                              QString::fromStdString(fmt::format(
+                                                  "{:016X}", Core::GetHomeMenuTitleId(
+                                                                 static_cast<u32>(region)))));
+                            }
                         }
                     } else if (command == QStringLiteral("screenshot")) {
                         const QString screen = object.value(QStringLiteral("screen")).toString();
