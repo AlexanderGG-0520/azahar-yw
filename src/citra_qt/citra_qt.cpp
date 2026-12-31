@@ -629,7 +629,7 @@ GMainWindow::GMainWindow(Core::System& system_)
                         result.insert(QStringLiteral("pid"),
                                       static_cast<double>(QCoreApplication::applicationPid()));
                         result.insert(QStringLiteral("active"), active);
-                        result.insert(QStringLiteral("input_pending"), system.qa_input.Pending()); 
+                        result.insert(QStringLiteral("input_pending"), system.qa_input.Pending());
                         const QWidget* const qa_render_window =
                             ui->action_Single_Window_Mode->isChecked()
                                 ? static_cast<const QWidget*>(this)
