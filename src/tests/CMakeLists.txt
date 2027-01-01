@@ -13,6 +13,8 @@ add_executable(tests
     core/core_timing.cpp
     core/hle/result.cpp
     core/rpc/savestate_packet.cpp
+    core/qa_input.cpp
+    core/qa_state_control.cpp
     core/arm/fastinterp.cpp
     core/file_sys/path_parser.cpp
     core/file_sys/delay_generator.cpp
@@ -56,6 +58,7 @@ add_executable(tests
     audio_core/audio_fixures.h
     audio_core/decoder_tests.cpp
     video_core/msaa.cpp
+    video_core/surface_cache_telemetry.cpp
     video_core/pica_types.cpp
     video_core/shader.cpp
     audio_core/merryhime_3ds_audio/merry_audio/merry_audio.cpp
@@ -77,6 +80,10 @@ if (BSD STREQUAL "NetBSD")
 endif()
 
 target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core input_common)
+if (ENABLE_QT)
+    target_sources(tests PRIVATE citra_cli.cpp)
+    target_link_libraries(tests PRIVATE citra_cli)
+endif()
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 cryptopp nihstro-headers Threads::Threads)
 
 if (ENABLE_LIBRETRO)

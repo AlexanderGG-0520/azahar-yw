@@ -27,6 +27,7 @@
 #include "core/hle/kernel/config_mem.h"
 #include "core/hle/kernel/errors.h"
 #include "core/hle/kernel/event.h"
+#include "core/hle/home_handoff_trace.h"
 #include "core/hle/kernel/handle_table.h"
 #include "core/hle/kernel/ipc.h"
 #include "core/hle/kernel/ipc_debugger/recorder.h"
@@ -1066,7 +1067,8 @@ Result SVC::OpenThread(Handle* out_handle, Handle process_handle, u32 thread_id)
 /// Close a handle
 Result SVC::CloseHandle(Handle handle) {
     const auto process = kernel.GetCurrentProcess();
-    if (process && process->codeset && IsYoKaiWatch2Title(process->codeset->program_id)) {
+    if (process && process->codeset && IsYoKaiWatch2Title(process->codeset->program_id) &&
+        Core::HLE::IsHomeHandoffTraceEnabled()) {
         const auto object = process->handle_table.GetGeneric(handle);
         LOG_INFO(Kernel_SVC,
                  "[HOME-HANDOFF] YW2 CloseHandle: pid={} thread={} pc=0x{:08X} handle=0x{:08X} "
@@ -1078,19 +1080,6 @@ Result SVC::CloseHandle(Handle handle) {
                  GetReg(15), handle, object != nullptr,
                  object ? object->GetTypeName() : "<invalid>",
                  object ? object->GetName() : "<invalid>");
-        // Diagnostic only: the guest NDSP sleep callback closes the DSP semaphore
-        // while another guest thread may still try to signal it. Do not change
-        // handle validity or SVC results here.
-        if (object && object->GetHandleType() == HandleType::Event &&
-            object->GetName() == "DSP_DSP::semaphore_event") {
-            const auto* current_thread = kernel.GetCurrentThreadManager().GetCurrentThread();
-            LOG_WARNING(Kernel_SVC,
-                        "[DSP-SEM-RACE] Close DSP semaphore: pid={} thread={} pc=0x{:08X} "
-                        "handle=0x{:08X} object_id={} ticks={}",
-                        process->process_id, current_thread ? current_thread->thread_id : 0,
-                        GetReg(15), handle, object->GetObjectId(),
-                        system.CoreTiming().GetGlobalTicks());
-        }
     }
 
     // A guest NDSP worker may still be about to signal dspSem after a
@@ -1100,6 +1089,14 @@ Result SVC::CloseHandle(Handle handle) {
     if (closing_object && closing_object->GetHandleType() == HandleType::Event &&
         closing_object->GetName() == "DSP_DSP::semaphore_event") {
         const auto* current_thread = kernel.GetCurrentThreadManager().GetCurrentThread();
+        if (process->codeset && IsYoKaiWatch2Title(process->codeset->program_id)) {
+            LOG_WARNING(Kernel_SVC,
+                        "[DSP-SEM-RACE] Close DSP semaphore: pid={} thread={} pc=0x{:08X} "
+                        "handle=0x{:08X} object_id={} ticks={}",
+                        process->process_id, current_thread ? current_thread->thread_id : 0,
+                        GetReg(15), handle, closing_object->GetObjectId(),
+                        system.CoreTiming().GetGlobalTicks());
+        }
         if (current_thread) {
             constexpr s64 DspSemaphoreGraceTicks = msToCycles(5);
             const s64 now = system.CoreTiming().GetGlobalTicks();
@@ -1224,19 +1221,22 @@ Result SVC::WaitSynchronization1(Handle handle, s64 nano_seconds) {
         }
     }
 
-    if (process && process->codeset && IsYoKaiWatch2Title(process->codeset->program_id)) {
+    if (!object) {
+        if (process && process->codeset && IsYoKaiWatch2Title(process->codeset->program_id)) {
+            LOG_CRITICAL(Kernel_SVC,
+                         "[HOME-HANDOFF] YW2 WaitSynchronization1 INVALID: pid={} thread={} "
+                         "pc=0x{:08X} handle=0x{:08X} timeout={}",
+                         process->process_id, thread ? thread->thread_id : 0, GetReg(15), handle,
+                         nano_seconds);
+        }
+    } else if (process && process->codeset && IsYoKaiWatch2Title(process->codeset->program_id) &&
+               Core::HLE::IsHomeHandoffTraceEnabled()) {
         if (object) {
             LOG_INFO(Kernel_SVC,
                      "[HOME-HANDOFF] YW2 WaitSynchronization1: pid={} thread={} pc=0x{:08X} "
                      "handle=0x{:08X} type={} name={} timeout={}",
                      process->process_id, thread ? thread->thread_id : 0, GetReg(15), handle,
                      object->GetTypeName(), object->GetName(), nano_seconds);
-        } else {
-            LOG_CRITICAL(Kernel_SVC,
-                         "[HOME-HANDOFF] YW2 WaitSynchronization1 INVALID: pid={} thread={} "
-                         "pc=0x{:08X} handle=0x{:08X} timeout={}",
-                         process->process_id, thread ? thread->thread_id : 0, GetReg(15), handle,
-                         nano_seconds);
         }
     }
 
@@ -3455,7 +3455,8 @@ void SVC::CallSVC(u32 immediate) {
         }
 
         const u32 out_r0 = GetReg(0);
-        if (out_r0 == ResultInvalidHandle.raw && !(level256_plugin_context && immediate == 0x7D)) {
+        if (out_r0 == ResultInvalidHandle.raw && !(level256_plugin_context && immediate == 0x7D) &&
+            Core::HLE::IsHomeHandoffTraceEnabled()) {
             // A guest invalid-handle result is not a fatal emulator failure. The SVC
             // wrapper already logs the error; retain supplemental context at Debug.
             LOG_DEBUG(

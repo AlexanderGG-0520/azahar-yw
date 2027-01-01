@@ -4,6 +4,10 @@
 
 #pragma once
 
+#include <mutex>
+#include <string_view>
+#include <typeinfo>
+#include <vector>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -87,6 +91,24 @@ public:
         return master_semaphore->CurrentTick();
     }
 
+    /// Tags following scheduler work with the renderer frame for the opt-in QA trace.
+    void SetQaProfileFrame(s32 frame) {
+        if (qa_profile_enabled) {
+            qa_profile_frame = frame;
+        }
+    }
+
+    [[nodiscard]] bool QaProfileEnabled() const {
+        return qa_profile_enabled;
+    }
+
+    [[nodiscard]] s32 QaProfileFrame() const {
+        return qa_profile_frame;
+    }
+
+    /// Writes the opt-in scheduler trace after rendering has stopped.
+    void WriteQaProfile() const;
+
     /// Returns true when a tick has been triggered by the GPU.
     [[nodiscard]] bool IsFree(u64 tick) const noexcept {
         return master_semaphore->IsFree(tick);
@@ -105,6 +127,7 @@ private:
         virtual ~Command() = default;
 
         virtual void Execute(vk::CommandBuffer cmdbuf) const = 0;
+        virtual const char* DebugName() const = 0;
 
         Command* GetNext() const {
             return next;
@@ -131,13 +154,17 @@ private:
             command(cmdbuf);
         }
 
+        const char* DebugName() const override {
+            return typeid(T).name();
+        }
+
     private:
         T command;
     };
 
     class CommandChunk final {
     public:
-        void ExecuteAll(vk::CommandBuffer cmdbuf);
+        void ExecuteAll(vk::CommandBuffer cmdbuf, Scheduler* scheduler, s32 frame, u64 tick);
 
         template <typename T>
         bool Record(T& command) {
@@ -174,13 +201,26 @@ private:
         }
 
     private:
+        friend class Scheduler;
         Command* first = nullptr;
         Command* last = nullptr;
 
         std::size_t recorded_counts = 0;
         std::size_t command_offset = 0;
         bool submit = false;
+        s32 qa_profile_frame{};
+        u64 qa_dispatch_time_ns{};
         alignas(std::max_align_t) std::array<u8, 0x8000> data{};
+    };
+
+    struct QaProfileSample {
+        s32 frame;
+        u64 tick;
+        u64 detail;
+        u64 monotonic_ns;
+        u64 duration_ns;
+        std::string_view stage;
+        std::string_view description;
     };
 
 private:
@@ -191,6 +231,8 @@ private:
     void SubmitExecution(vk::Semaphore signal_semaphore, vk::Semaphore wait_semaphore);
 
     void AcquireNewChunk();
+    void RecordQaProfile(s32 frame, u64 tick, std::string_view stage, u64 start_ns,
+                        u64 end_ns, u64 detail = 0, std::string_view description = {});
 
 private:
     std::unique_ptr<MasterSemaphore> master_semaphore;
@@ -208,6 +250,10 @@ private:
     std::condition_variable_any event_cv;
     std::jthread worker_thread;
     bool use_worker_thread;
+    bool qa_profile_enabled{};
+    s32 qa_profile_frame{};
+    mutable std::mutex qa_profile_mutex;
+    std::vector<QaProfileSample> qa_profile_samples;
 };
 
 } // namespace Vulkan

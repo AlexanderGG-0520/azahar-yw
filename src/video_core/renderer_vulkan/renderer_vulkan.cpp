@@ -3,6 +3,7 @@
 // Refer to the LICENSE file included.
 
 #include "common/assert.h"
+#include "common/file_util.h"
 #include "common/logging/log.h"
 #include "common/memory_detect.h"
 #include "common/microprofile.h"
@@ -24,6 +25,8 @@
 #include "video_core/host_shaders/vulkan_cursor_vert.h"
 
 #include <vk_mem_alloc.h>
+#include <chrono>
+#include <sstream>
 #if defined(__APPLE__) && !defined(HAVE_LIBRETRO)
 #include "common/apple_utils.h"
 #endif
@@ -156,6 +159,7 @@ RendererVulkan::~RendererVulkan() {
     scheduler.Finish();
     main_present_window.WaitPresent();
     device.waitIdle();
+    scheduler.WriteQaProfile();
 
     device.destroyShaderModule(present_vertex_shader);
     for (u32 i = 0; i < PRESENT_PIPELINES; i++) {
@@ -175,6 +179,29 @@ RendererVulkan::~RendererVulkan() {
     device.destroyPipeline(cursor_pipeline);
     device.destroyShaderModule(cursor_vertex_shader);
     device.destroyShaderModule(cursor_fragment_shader);
+
+    if (SurfaceFrameProfileEnabled() && !qa_vulkan_stage_profile.empty()) {
+        std::ostringstream stream;
+        stream << "renderer_frame,monotonic_ns,stage,duration_ns\n";
+        for (const auto& sample : qa_vulkan_stage_profile) {
+            stream << sample.frame << ',' << sample.monotonic_ns << ',' << sample.stage << ','
+                   << sample.duration_ns << '\n';
+        }
+        FileUtil::IOFile file(FileUtil::GetUserPath(FileUtil::UserPath::LogDir) +
+                                  "/qa-vulkan-stage-profile.csv",
+                              "w");
+        if (!file.WriteString(stream.str())) {
+            LOG_WARNING(Render_Vulkan, "Could not write opt-in QA Vulkan stage profile");
+        }
+    }
+}
+
+void RendererVulkan::RecordQaVulkanStage(std::string_view stage, u64 start_ns, u64 end_ns) {
+    if (!SurfaceFrameProfileEnabled()) {
+        return;
+    }
+    qa_vulkan_stage_profile.push_back(
+        {current_frame, static_cast<s64>(start_ns), end_ns - start_ns, stage});
 }
 
 void RendererVulkan::PrepareRendertarget() {
@@ -254,7 +281,19 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
                                     bool flipped) {
     if (!Settings::values.use_skip_duplicate_frames.GetValue() ||
         Core::PerfStats::game_frames_updated) {
-        Frame* frame = window.GetRenderFrame();
+        Frame* frame;
+        if (SurfaceFrameProfileEnabled()) {
+            const auto stage_start = std::chrono::steady_clock::now();
+            frame = window.GetRenderFrame();
+            const auto stage_end = std::chrono::steady_clock::now();
+            RecordQaVulkanStage(
+                "get_render_frame", std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        stage_start.time_since_epoch()).count(),
+                std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                    .count());
+        } else {
+            frame = window.GetRenderFrame();
+        }
 
         if (layout.width != frame->width || layout.height != frame->height) {
             window.WaitPresent();
@@ -267,9 +306,31 @@ void RendererVulkan::RenderToWindow(PresentWindow& window, const Layout::Framebu
         clear_color.float32[2] = Settings::values.bg_blue.GetValue();
         clear_color.float32[3] = 1.0f;
 
-        DrawScreens(frame, layout, flipped);
+        if (SurfaceFrameProfileEnabled()) {
+            const auto stage_start = std::chrono::steady_clock::now();
+            DrawScreens(frame, layout, flipped);
+            const auto stage_end = std::chrono::steady_clock::now();
+            RecordQaVulkanStage(
+                "draw_screens_cpu", std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        stage_start.time_since_epoch()).count(),
+                std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                    .count());
+        } else {
+            DrawScreens(frame, layout, flipped);
+        }
         scheduler.Flush(frame->render_ready);
-        window.Present(frame);
+        if (SurfaceFrameProfileEnabled()) {
+            const auto stage_start = std::chrono::steady_clock::now();
+            window.Present(frame);
+            const auto stage_end = std::chrono::steady_clock::now();
+            RecordQaVulkanStage(
+                "present_cpu", std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   stage_start.time_since_epoch()).count(),
+                std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                    .count());
+        } else {
+            window.Present(frame);
+        }
         if ((secondaryWindowEnabled && isSecondaryWindow) || (!secondaryWindowEnabled)) {
             Core::PerfStats::game_frames_updated = false;
             screenRendered = true;
@@ -1136,6 +1197,10 @@ void RendererVulkan::DrawCursor(const Layout::FramebufferLayout& layout) {
 }
 
 void RendererVulkan::SwapBuffers() {
+    const bool profile_vulkan_stages = SurfaceFrameProfileEnabled();
+    if (profile_vulkan_stages) {
+        scheduler.SetQaProfileFrame(current_frame);
+    }
     system.perf_stats->StartSwap();
     screenRendered = false;
 #ifndef ANDROID
@@ -1156,10 +1221,34 @@ void RendererVulkan::SwapBuffers() {
 #endif
 
     const Layout::FramebufferLayout& layout = render_window.GetFramebufferLayout();
-    PrepareRendertarget();
+    if (profile_vulkan_stages) {
+        const auto stage_start = std::chrono::steady_clock::now();
+        PrepareRendertarget();
+        const auto stage_end = std::chrono::steady_clock::now();
+        RecordQaVulkanStage(
+            "prepare_rendertarget_cpu",
+            std::chrono::duration_cast<std::chrono::nanoseconds>(stage_start.time_since_epoch())
+                .count(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                .count());
+    } else {
+        PrepareRendertarget();
+    }
     RenderScreenshot();
     isSecondaryWindow = false;
-    RenderToWindow(main_present_window, layout, false);
+    if (profile_vulkan_stages) {
+        const auto stage_start = std::chrono::steady_clock::now();
+        RenderToWindow(main_present_window, layout, false);
+        const auto stage_end = std::chrono::steady_clock::now();
+        RecordQaVulkanStage(
+            "render_to_window_main",
+            std::chrono::duration_cast<std::chrono::nanoseconds>(stage_start.time_since_epoch())
+                .count(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                .count());
+    } else {
+        RenderToWindow(main_present_window, layout, false);
+    }
 #ifndef ANDROID
     if (Settings::values.layout_option.GetValue() == Settings::LayoutOption::SeparateWindows) {
         ASSERT(secondary_window);
@@ -1187,9 +1276,33 @@ void RendererVulkan::SwapBuffers() {
     }
 #endif
     if (!screenRendered) {
-        scheduler.Finish();
+        if (profile_vulkan_stages) {
+            const auto stage_start = std::chrono::steady_clock::now();
+            scheduler.Finish();
+            const auto stage_end = std::chrono::steady_clock::now();
+            RecordQaVulkanStage(
+                "scheduler_finish",
+                std::chrono::duration_cast<std::chrono::nanoseconds>(stage_start.time_since_epoch())
+                    .count(),
+                std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                    .count());
+        } else {
+            scheduler.Finish();
+        }
     }
-    LimitFramesAheadOfGpu();
+    if (profile_vulkan_stages) {
+        const auto stage_start = std::chrono::steady_clock::now();
+        LimitFramesAheadOfGpu();
+        const auto stage_end = std::chrono::steady_clock::now();
+        RecordQaVulkanStage(
+            "limit_frames_ahead_wait",
+            std::chrono::duration_cast<std::chrono::nanoseconds>(stage_start.time_since_epoch())
+                .count(),
+            std::chrono::duration_cast<std::chrono::nanoseconds>(stage_end.time_since_epoch())
+                .count());
+    } else {
+        LimitFramesAheadOfGpu();
+    }
 
     system.perf_stats->EndSwap();
     rasterizer.TickFrame();
@@ -1204,7 +1317,7 @@ void RendererVulkan::LimitFramesAheadOfGpu() {
 }
 
 void RendererVulkan::RenderScreenshot() {
-    if (!settings.screenshot_requested.exchange(false)) {
+    if (!settings.screenshot_requested.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1213,6 +1326,9 @@ void RendererVulkan::RenderScreenshot() {
     }
 
     settings.screenshot_complete_callback(false);
+    settings.screenshot_complete_callback = {};
+    settings.screenshot_bits = nullptr;
+    settings.screenshot_requested.store(false, std::memory_order_release);
 }
 
 void RendererVulkan::RenderScreenshotWithStagingCopy() {

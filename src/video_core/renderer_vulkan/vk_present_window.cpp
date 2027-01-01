@@ -13,6 +13,8 @@
 #include "video_core/renderer_vulkan/vk_swapchain.h"
 #include "vk_platform.h"
 
+#include <cstdlib>
+#include <string_view>
 #include <vk_mem_alloc.h>
 
 MICROPROFILE_DEFINE(Vulkan_WaitPresent, "Vulkan", "Wait For Present", MP_RGB(128, 128, 128));
@@ -20,6 +22,14 @@ MICROPROFILE_DEFINE(Vulkan_WaitPresent, "Vulkan", "Wait For Present", MP_RGB(128
 namespace Vulkan {
 
 namespace {
+
+bool IsSwapchainTraceEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("AZAHAR_YW_QA_SWAPCHAIN_TRACE");
+        return value != nullptr && std::string_view{value} == "1";
+    }();
+    return enabled;
+}
 
 bool CanBlitToSwapchain(const vk::PhysicalDevice& physical_device, vk::Format format) {
     const vk::FormatProperties props{physical_device.getFormatProperties(format)};
@@ -371,7 +381,7 @@ void PresentWindow::NotifySurfaceChanged() {
 }
 
 void PresentWindow::CopyToSwapchain(Frame* frame) {
-    const auto recreate_swapchain = [&] {
+    const auto recreate_swapchain = [&](const char* reason) {
 #ifdef ANDROID
         {
             std::unique_lock lock{recreate_surface_mutex};
@@ -379,9 +389,25 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
             surface = next_surface;
         }
 #endif
+        if (IsSwapchainTraceEnabled()) {
+            const auto old_extent = swapchain.GetExtent();
+            LOG_INFO(Render_Vulkan,
+                     "QA_SWAPCHAIN_RECREATE_V1 before reason={} requested={}x{} extent={}x{} "
+                     "vsync={} present_mode={}",
+                     reason, frame->width, frame->height, old_extent.width, old_extent.height,
+                     Settings::values.use_vsync.GetValue(),
+                     vk::to_string(swapchain.GetPresentMode()));
+        }
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         graphics_queue.waitIdle();
         swapchain.Create(frame->width, frame->height, surface, low_refresh_rate);
+        if (IsSwapchainTraceEnabled()) {
+            const auto new_extent = swapchain.GetExtent();
+            LOG_INFO(Render_Vulkan, "QA_SWAPCHAIN_RECREATE_V1 after reason={} extent={}x{} "
+                                   "present_mode={}",
+                     reason, new_extent.width, new_extent.height,
+                     vk::to_string(swapchain.GetPresentMode()));
+        }
     };
 
 #ifndef ANDROID
@@ -391,12 +417,12 @@ void PresentWindow::CopyToSwapchain(Frame* frame) {
     const bool vsync_changed = vsync_enabled != use_vsync;
     if (vsync_changed || size_changed) [[unlikely]] {
         vsync_enabled = use_vsync;
-        recreate_swapchain();
+        recreate_swapchain(size_changed ? "framebuffer-size" : "vsync-setting");
     }
 #endif
 
     while (!swapchain.AcquireNextImage()) {
-        recreate_swapchain();
+        recreate_swapchain("acquire-failed");
     }
 
     const vk::Image swapchain_image = swapchain.Image();

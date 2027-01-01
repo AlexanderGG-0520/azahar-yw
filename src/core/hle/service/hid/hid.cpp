@@ -149,6 +149,15 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
 
     using namespace Settings::NativeButton;
 
+    const auto movie_mode = system.Movie().GetPlayMode();
+    const bool movie_playback = movie_mode == Core::Movie::PlayMode::Playing ||
+                                movie_mode == Core::Movie::PlayMode::MovieFinished;
+    const bool artic_ready = artic_controller.get() && artic_controller->IsReady();
+    if (system.qa_input.Pending() && Core::QAInput::ShouldClear(movie_playback, artic_ready)) {
+        system.qa_input.Clear();
+    }
+    const auto qa = system.qa_input.Consume();
+
     if (artic_controller.get() && artic_controller->IsReady()) {
         constexpr u32 HID_VALID_KEYS = 0xF0003FFF;
         constexpr u32 LIBCTRU_TOUCH_KEY = (1 << 20);
@@ -240,6 +249,12 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         circle_pad_old_y.erase(circle_pad_old_y.begin());
         circle_pad_old_y.push_back(circle_pad_new_y);
 
+        if (qa) {
+            state.hex = qa->buttons;
+            circle_pad_x = qa->circle_x;
+            circle_pad_y = qa->circle_y;
+        }
+
         system.Movie().HandlePadAndCircleStatus(state, circle_pad_x, circle_pad_y);
 
         const DirectionState direction = GetStickDirectionState(circle_pad_x, circle_pad_y);
@@ -292,6 +307,11 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
         touch_entry.x = static_cast<u16>(x * Core::kScreenBottomWidth);
         touch_entry.y = static_cast<u16>(y * Core::kScreenBottomHeight);
         touch_entry.valid.Assign(pressed ? 1 : 0);
+        if (qa) {
+            touch_entry.x = qa->touch_x;
+            touch_entry.y = qa->touch_y;
+            touch_entry.valid.Assign(qa->touch ? 1 : 0);
+        }
 
         system.Movie().HandleTouchStatus(touch_entry);
     }

@@ -16,6 +16,7 @@
 #include "core/hle/kernel/mutex.h"
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/romfs.h"
+#include "core/hle/home_handoff_trace.h"
 #include "core/hle/service/am/am.h"
 #include "core/hle/service/apt/applet_manager.h"
 #include "core/hle/service/apt/apt.h"
@@ -363,11 +364,14 @@ void Module::APTInterface::NotifyToWait(Kernel::HLERequestContext& ctx) {
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(ResultSuccess); // No error
 
-    const auto caller_process = ctx.ClientThread()->owner_process.lock();
-    LOG_INFO(Service_APT,
-             "[HOME-HANDOFF] NotifyToWait(STUB) app_id={} caller_pid={} caller_title={:016X}",
-             app_id, caller_process ? caller_process->process_id : 0,
-             caller_process && caller_process->codeset ? caller_process->codeset->program_id : 0);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        const auto caller_process = ctx.ClientThread()->owner_process.lock();
+        LOG_INFO(Service_APT,
+                 "[HOME-HANDOFF] NotifyToWait(STUB) app_id={} caller_pid={} caller_title={:016X}",
+                 app_id, caller_process ? caller_process->process_id : 0,
+                 caller_process && caller_process->codeset ? caller_process->codeset->program_id
+                                                           : 0);
+    }
 }
 
 void Module::APTInterface::GetLockHandle(Kernel::HLERequestContext& ctx) {
@@ -397,12 +401,14 @@ void Module::APTInterface::Enable(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
     const auto attributes = rp.Pop<u32>();
 
-    const auto caller_process = ctx.ClientThread()->owner_process.lock();
-    LOG_INFO(Service_APT,
-             "[HOME-HANDOFF] Enable caller_pid={} caller_title={:016X} attributes={:#010X}",
-             caller_process ? caller_process->process_id : 0,
-             caller_process && caller_process->codeset ? caller_process->codeset->program_id : 0,
-             attributes);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        const auto caller_process = ctx.ClientThread()->owner_process.lock();
+        LOG_INFO(Service_APT,
+                 "[HOME-HANDOFF] Enable caller_pid={} caller_title={:016X} attributes={:#010X}",
+                 caller_process ? caller_process->process_id : 0,
+                 caller_process && caller_process->codeset ? caller_process->codeset->program_id : 0,
+                 attributes);
+    }
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(apt->applet_manager->Enable(attributes));
@@ -709,13 +715,15 @@ void Module::APTInterface::StartApplication(Kernel::HLERequestContext& ctx) {
     const auto parameter = rp.PopStaticBuffer();
     const auto hmac = rp.PopStaticBuffer();
 
-    const auto caller_process = ctx.ClientThread()->owner_process.lock();
-    LOG_INFO(Service_APT,
-             "[HOME-HANDOFF] StartApplication caller_pid={} caller_title={:016X} "
-             "parameter_size={:#010X} hmac_size={:#010X} paused={}",
-             caller_process ? caller_process->process_id : 0,
-             caller_process && caller_process->codeset ? caller_process->codeset->program_id : 0,
-             parameter_size, hmac_size, paused);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        const auto caller_process = ctx.ClientThread()->owner_process.lock();
+        LOG_INFO(Service_APT,
+                 "[HOME-HANDOFF] StartApplication caller_pid={} caller_title={:016X} "
+                 "parameter_size={:#010X} hmac_size={:#010X} paused={}",
+                 caller_process ? caller_process->process_id : 0,
+                 caller_process && caller_process->codeset ? caller_process->codeset->program_id : 0,
+                 parameter_size, hmac_size, paused);
+    }
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(apt->applet_manager->StartApplication(parameter, hmac, paused));
@@ -723,11 +731,15 @@ void Module::APTInterface::StartApplication(Kernel::HLERequestContext& ctx) {
 
 void Module::APTInterface::WakeupApplication(Kernel::HLERequestContext& ctx) {
     IPC::RequestParser rp(ctx);
-    const auto caller_process = ctx.ClientThread()->owner_process.lock();
 
-    LOG_INFO(Service_APT, "[HOME-HANDOFF] WakeupApplication caller_pid={} caller_title={:016X}",
-             caller_process ? caller_process->process_id : 0,
-             caller_process && caller_process->codeset ? caller_process->codeset->program_id : 0);
+    if (Core::HLE::IsHomeHandoffTraceEnabled()) {
+        const auto caller_process = ctx.ClientThread()->owner_process.lock();
+        LOG_INFO(Service_APT,
+                 "[HOME-HANDOFF] WakeupApplication caller_pid={} caller_title={:016X}",
+                 caller_process ? caller_process->process_id : 0,
+                 caller_process && caller_process->codeset ? caller_process->codeset->program_id
+                                                           : 0);
+    }
 
     IPC::RequestBuilder rb = rp.MakeBuilder(1, 0);
     rb.Push(apt->applet_manager->WakeupApplication(nullptr, {}));

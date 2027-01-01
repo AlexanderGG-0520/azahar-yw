@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <type_traits>
 #include <boost/container/small_vector.hpp>
 #include <boost/range/iterator_range.hpp>
@@ -98,6 +99,7 @@ RasterizerCache<T>::RasterizerCache(Memory::MemorySystem& memory_,
 template <class T>
 RasterizerCache<T>::~RasterizerCache() {
     ClearAll(false);
+    renderer.PublishSurfaceTelemetry(telemetry);
 }
 
 template <class T>
@@ -127,23 +129,59 @@ void RasterizerCache<T>::TickFrame() {
         }
         UnregisterAll();
     }
+    renderer.PublishSurfaceTelemetry(telemetry);
+}
+
+template <class T>
+void RasterizerCache<T>::SentenceSurface(SurfaceId surface_id) {
+    sentenced.push_back({
+        .surface_id = surface_id,
+        .resource_tick = runtime.GetResourceTick(),
+        .frame = static_cast<u64>(renderer.GetCurrentFrame()),
+    });
+    if (renderer.SurfaceTelemetryEnabled()) {
+        ++telemetry.sentenced_surfaces;
+        telemetry.UpdatePending(sentenced.size());
+    }
 }
 
 template <class T>
 void RasterizerCache<T>::RunGarbageCollector() {
-    const u64 remove_tick = runtime.GetResourceTick();
+    const bool profile = renderer.SurfaceFrameProfileEnabled();
+    const auto profile_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const u64 resource_free_tick = runtime.GetResourceFreeTick();
+    const u64 current_frame = static_cast<u64>(renderer.GetCurrentFrame());
+    const bool measure = renderer.SurfaceTelemetryEnabled();
+    if (measure) {
+        ++telemetry.gc_passes;
+    }
     for (auto it = sentenced.begin(); it != sentenced.end();) {
-        const auto [surface_id, resource_tick] = *it;
-        // Anything older(lower tick-value) than the resource-free tick-value is done being used
-        // and is ready to be deleted
-        if (remove_tick >= resource_tick) {
-            // Resource is still possibly in-use, skip
-            it++;
+        const bool in_use = resource_free_tick <= it->resource_tick;
+        const bool recyclable = current_frame < it->frame + RECYCLE_FRAMES;
+        if (in_use || recyclable) {
+            if (measure) {
+                telemetry.gc_retained_in_use += in_use;
+                telemetry.gc_retained_young += recyclable;
+            }
+            ++it;
             continue;
         }
-        RemoveFramebuffers(surface_id);
-        slot_surfaces.erase(surface_id);
+        RemoveFramebuffers(it->surface_id);
+        slot_surfaces.erase(it->surface_id);
         it = sentenced.erase(it);
+        if (measure) {
+            ++telemetry.gc_erased_surfaces;
+        }
+    }
+    if (measure) {
+        telemetry.UpdatePending(sentenced.size());
+    }
+    if (profile) {
+        telemetry.gc_time_ns +=
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - profile_start)
+                                 .count());
     }
 }
 
@@ -175,7 +213,7 @@ void RasterizerCache<T>::RemoveTextureCubeFace(SurfaceId surface_id) {
         }
         if (std::none_of(cube.face_ids.begin(), cube.face_ids.end(),
                          [](SurfaceId id) { return id; })) {
-            sentenced.emplace_back(cube.surface_id, runtime.GetResourceTick());
+            SentenceSurface(cube.surface_id);
             it = texture_cube_cache.erase(it);
         } else {
             it++;
@@ -611,7 +649,7 @@ SurfaceId RasterizerCache<T>::GetTextureSurface(const Pica::Texture::TextureInfo
         SurfaceId tmp_surface_id = CreateSurface(params, initial_flags);
         Surface& src_surface = slot_surfaces[src_surface_id];
         Surface& tmp_surface = slot_surfaces[tmp_surface_id];
-        sentenced.emplace_back(tmp_surface_id, runtime.GetResourceTick());
+        SentenceSurface(tmp_surface_id);
 
         const TextureBlit blit = {
             .src_level = src_surface.LevelOf(params.addr),
@@ -891,6 +929,9 @@ template <class T>
 template <MatchFlags find_flags>
 SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch match_scale_type,
                                         std::optional<SurfaceInterval> validate_interval) {
+    const bool profile = renderer.SurfaceFrameProfileEnabled();
+    const auto profile_start =
+        profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     SurfaceId match_id{};
     bool match_valid = false;
     u32 match_scale = 0;
@@ -987,6 +1028,19 @@ SurfaceId RasterizerCache<T>::FindMatch(const SurfaceParams& params, ScaleMatch 
             return std::make_pair(surface.CanTexCopy(params), surface.GetInterval());
         });
     });
+    if (renderer.SurfaceTelemetryEnabled()) {
+        if (match_id) {
+            ++telemetry.match_hits;
+        } else {
+            ++telemetry.match_misses;
+        }
+    }
+    if (profile) {
+        telemetry.lookup_time_ns +=
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - profile_start)
+                                 .count());
+    }
     return match_id;
 }
 
@@ -1224,7 +1278,10 @@ bool RasterizerCache<T>::UploadCustomSurface(SurfaceId surface_id, SurfaceInterv
             if (!replaced.IsCustom()) {
                 replaced.flags &= ~SurfaceFlagBits::Custom;
             }
-            sentenced.emplace_back(old_id, runtime.GetResourceTick());
+            if (renderer.SurfaceTelemetryEnabled()) {
+                ++telemetry.custom_replacements;
+            }
+            SentenceSurface(old_id);
         }
 
         // swap_and_insert can grow slot_surfaces, so the reference above may be dangling
@@ -1470,17 +1527,26 @@ template <class T>
 SurfaceId RasterizerCache<T>::CreateSurface(const SurfaceParams& params,
                                             const SurfaceFlagBits& initial_flags) {
     const SurfaceId surface_id = [&] {
-        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& pair) {
-            return slot_surfaces[pair.first] == params &&
-                   slot_surfaces[pair.first].res_scale == params.res_scale &&
-                   slot_surfaces[pair.first].sample_count == params.sample_count &&
-                   runtime.GetResourceTick() >= pair.second;
+        const u64 resource_recycle_tick = runtime.GetResourceRecycleTick();
+        const auto it = std::find_if(sentenced.begin(), sentenced.end(), [&](const auto& entry) {
+            const Surface& surface = slot_surfaces[entry.surface_id];
+            return resource_recycle_tick > entry.resource_tick && surface == params &&
+                   surface.res_scale == params.res_scale &&
+                   surface.sample_count == params.sample_count;
         });
         if (it == sentenced.end()) {
-            return slot_surfaces.insert(runtime, params, initial_flags);
+            const auto new_id = slot_surfaces.insert(runtime, params, initial_flags);
+            if (renderer.SurfaceTelemetryEnabled()) {
+                ++telemetry.new_surfaces;
+            }
+            return new_id;
         }
-        const SurfaceId surface_id = it->first;
+        const SurfaceId surface_id = it->surface_id;
         sentenced.erase(it);
+        if (renderer.SurfaceTelemetryEnabled()) {
+            ++telemetry.recycled_surfaces;
+            telemetry.UpdatePending(sentenced.size());
+        }
         return surface_id;
     }();
     Surface& surface = slot_surfaces[surface_id];
@@ -1529,7 +1595,7 @@ void RasterizerCache<T>::UnregisterSurface(SurfaceId surface_id) {
 
     if (surface.type != SurfaceType::Fill) {
         RemoveTextureCubeFace(surface_id);
-        sentenced.emplace_back(surface_id, runtime.GetResourceTick());
+        SentenceSurface(surface_id);
         return;
     }
 

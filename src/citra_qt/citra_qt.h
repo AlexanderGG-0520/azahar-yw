@@ -407,6 +407,8 @@ private:
 
     bool movie_playback_on_start = false;
     QString movie_playback_path;
+    bool qa_movie_control_active = false;
+    QString qa_movie_path;
 
     // Video dumping
     bool video_dumping_on_start = false;

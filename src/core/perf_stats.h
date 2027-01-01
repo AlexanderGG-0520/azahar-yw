@@ -9,9 +9,11 @@
 #include <chrono>
 #include <cstddef>
 #include <mutex>
+#include <vector>
 #include "common/bit_field.h"
 #include "common/common_types.h"
 #include "common/thread.h"
+#include "core/frame_advance_control.h"
 
 namespace Core {
 
@@ -127,6 +129,17 @@ public:
     static bool game_frames_updated;
 
 private:
+    struct QaFrameSample {
+        u64 frame;
+        s64 monotonic_ns;
+        double processing_ms;
+        double svc_ms;
+        double ipc_ms;
+        double gsp_cpu_ms;
+        double swap_wall_ms;
+        double remaining_ms;
+    };
+
     mutable std::mutex object_mutex;
 
     /// Title ID for the game that is running. 0 if there is no game running yet
@@ -178,8 +191,18 @@ private:
     Clock::time_point start_swap_time = reset_point;
     Clock::duration accumulated_swap_time = Clock::duration::zero();
 
+    // Opt-in diagnostic capture. Values are kept in memory and written after shutdown so disk I/O
+    // does not run in the timed frame loop.
+    bool qa_frame_profile_enabled{};
+    u64 qa_frame_index{};
+    std::vector<QaFrameSample> qa_frame_samples;
+    Clock::duration qa_profile_prev_svc_time = Clock::duration::zero();
+    Clock::duration qa_profile_prev_ipc_time = Clock::duration::zero();
+    Clock::duration qa_profile_prev_gpu_time = Clock::duration::zero();
+    Clock::duration qa_profile_prev_swap_time = Clock::duration::zero();
+
     /// Last recorded performance statistics.
-    Results last_stats;
+    Results last_stats{};
 };
 
 class FrameLimiter {
@@ -197,6 +220,8 @@ public:
     void SetFrameAdvancing(bool value);
     void AdvanceFrame();
     void WaitOnce();
+    FrameAdvanceControl::Snapshot GetFrameAdvanceState() const { return frame_control.GetSnapshot(); }
+    bool TryAdvanceAtFrame(u64 expected) { return frame_control.TryAdvanceAtFrame(expected); }
 
 private:
     /// Emulated system time (in microseconds) at the last limiter invocation
@@ -208,10 +233,7 @@ private:
     std::chrono::microseconds frame_limiting_delta_err{0};
 
     /// Whether to use frame advancing (i.e. frame by frame)
-    std::atomic_bool frame_advancing_enabled;
-
-    /// Event to advance the frame when frame advancing is enabled
-    Common::Event frame_advance_event;
+    FrameAdvanceControl frame_control;
 };
 
 } // namespace Core

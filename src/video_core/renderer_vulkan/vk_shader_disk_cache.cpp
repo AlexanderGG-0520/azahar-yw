@@ -11,6 +11,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_shader_disk_cache.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_util.h"
 #include "video_core/shader/generator/glsl_fs_shader_gen.h"
 #include "video_core/shader/generator/glsl_shader_gen.h"
@@ -97,14 +98,22 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
     const auto config_hash = config.Hash();
 
     const auto [iter_config, new_config] = programmable_vertex_map.try_emplace(config_hash);
+    const s32 qa_frame = parent.scheduler.QaProfileFrame();
+    const bool qa_profile_enabled = parent.scheduler.QaProfileEnabled();
     if (new_config) {
 
         LOG_NEW_OBJECT(Render_Vulkan, "New VS config {:016X}", config_hash);
 
         ExtraVSConfig extra_config = parent.CalcExtraConfig(config);
 
+        const u64 transform_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
         auto program =
             Common::HashableString(GLSL::GenerateVertexShader(setup, config, extra_config));
+        if (qa_profile_enabled) {
+            const u64 transform_end = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(qa_frame, config_hash, "vertex_source_transform", transform_start,
+                                    transform_end);
+        }
 
         if (program.empty()) {
             LOG_ERROR(Render_Vulkan, "Failed to retrieve programmable vertex shader");
@@ -117,17 +126,40 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseProgrammableVer
         auto [iter_prog, new_program] =
             programmable_vertex_cache.try_emplace(spirv_id, parent.instance);
         auto& shader = iter_prog->second;
+        if (qa_profile_enabled) {
+            const u64 now = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(qa_frame, spirv_id,
+                                    new_program ? "vertex_shader_cache_miss"
+                                                : "vertex_shader_cache_hit",
+                                    now, now);
+        }
 
         if (new_program) {
             LOG_NEW_OBJECT(Render_Vulkan, "New VS SPIRV {:016X}", spirv_id);
 
             shader.program = std::move(program);
             const vk::Device device = parent.instance.GetDevice();
-            parent.shader_workers.QueueWork([device, &shader, this, spirv_id] {
+            const u64 enqueue_time = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
+            parent.shader_workers.QueueWork([device, &shader, this, spirv_id, qa_frame,
+                                             enqueue_time, qa_profile_enabled] {
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, spirv_id, "vertex_shader_queue_delay",
+                                            enqueue_time, PipelineQaProfileNowNs());
+                }
+                const u64 compile_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 auto spirv = CompileGLSL(shader.program, vk::ShaderStageFlagBits::eVertex);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, spirv_id, "vertex_glsl_to_spirv",
+                                            compile_start, PipelineQaProfileNowNs());
+                }
                 AppendVSSPIRV(vs_cache, spirv, spirv_id);
                 shader.program.clear();
+                const u64 module_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 shader.module = CompileSPV(spirv, device);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, spirv_id, "vertex_spirv_module_create",
+                                            module_start, PipelineQaProfileNowNs());
+                }
                 shader.MarkDone();
             });
         }
@@ -153,21 +185,66 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFragmentShader(
     const auto fs_config_hash = fs_config.Hash();
     const auto [it, new_shader] = fragment_shaders.try_emplace(fs_config_hash, parent.instance);
     auto& shader = it->second;
+    const s32 qa_frame = parent.scheduler.QaProfileFrame();
+    const bool qa_profile_enabled = parent.scheduler.QaProfileEnabled();
+    if (qa_profile_enabled) {
+        const u64 now = PipelineQaProfileNowNs();
+        RecordPipelineQaProfile(qa_frame, fs_config_hash,
+                                new_shader ? "fragment_shader_cache_miss"
+                                           : "fragment_shader_cache_hit",
+                                now, now);
+    }
 
     if (new_shader) {
         LOG_NEW_OBJECT(Render_Vulkan, "New FS config {:016X}", fs_config_hash);
 
-        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash]() {
+        const u64 enqueue_time = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
+        parent.shader_workers.QueueWork([fs_config, user, this, &shader, fs_config_hash, qa_frame,
+                                         enqueue_time, qa_profile_enabled]() {
+            if (qa_profile_enabled) {
+                RecordPipelineQaProfile(qa_frame, fs_config_hash, "fragment_shader_queue_delay",
+                                        enqueue_time, PipelineQaProfileNowNs());
+            }
             std::vector<u32> spirv;
             const bool use_spirv = parent.profile.vk_use_spirv_generator;
             if (use_spirv && !fs_config.UsesSpirvIncompatibleConfig()) {
+                const u64 transform_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 spirv = SPIRV::GenerateFragmentShader(fs_config, parent.profile);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, fs_config_hash,
+                                            "fragment_spirv_transform", transform_start,
+                                            PipelineQaProfileNowNs());
+                }
+                const u64 module_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, fs_config_hash,
+                                            "fragment_spirv_module_create", module_start,
+                                            PipelineQaProfileNowNs());
+                }
             } else {
+                const u64 transform_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 const std::string code =
                     GLSL::GenerateFragmentShader(fs_config, user, parent.profile);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, fs_config_hash,
+                                            "fragment_source_transform", transform_start,
+                                            PipelineQaProfileNowNs());
+                }
+                const u64 compile_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eFragment);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, fs_config_hash,
+                                            "fragment_glsl_to_spirv", compile_start,
+                                            PipelineQaProfileNowNs());
+                }
+                const u64 module_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, fs_config_hash,
+                                            "fragment_spirv_module_create", module_start,
+                                            PipelineQaProfileNowNs());
+                }
             }
             shader.MarkDone();
 
@@ -208,18 +285,50 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
     } else {
         auto [it, new_shader] = fixed_geometry_shaders.try_emplace(gs_config_hash, parent.instance);
         auto& shader = it->second;
+        const s32 qa_frame = parent.scheduler.QaProfileFrame();
+        const bool qa_profile_enabled = parent.scheduler.QaProfileEnabled();
+        if (qa_profile_enabled) {
+            const u64 now = PipelineQaProfileNowNs();
+            RecordPipelineQaProfile(qa_frame, gs_config_hash,
+                                    new_shader ? "geometry_shader_cache_miss"
+                                               : "geometry_shader_cache_hit",
+                                    now, now);
+        }
 
         if (new_shader) {
             LOG_NEW_OBJECT(Render_Vulkan, "New GS config {:016X}", gs_config_hash);
 
-            parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash]() {
+            const u64 enqueue_time = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
+            parent.shader_workers.QueueWork([gs_config, this, &shader, gs_config_hash, qa_frame,
+                                             enqueue_time, qa_profile_enabled]() {
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, gs_config_hash, "geometry_shader_queue_delay",
+                                            enqueue_time, PipelineQaProfileNowNs());
+                }
                 ExtraFixedGSConfig extra;
                 extra.use_clip_planes = parent.profile.has_clip_planes;
                 extra.separable_shader = true;
 
+                const u64 transform_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 const auto code = GLSL::GenerateFixedGeometryShader(gs_config, extra);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, gs_config_hash,
+                                            "geometry_source_transform", transform_start,
+                                            PipelineQaProfileNowNs());
+                }
+                const u64 compile_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 const auto spirv = CompileGLSL(code, vk::ShaderStageFlagBits::eGeometry);
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, gs_config_hash, "geometry_glsl_to_spirv",
+                                            compile_start, PipelineQaProfileNowNs());
+                }
+                const u64 module_start = qa_profile_enabled ? PipelineQaProfileNowNs() : 0;
                 shader.module = CompileSPV(spirv, parent.instance.GetDevice());
+                if (qa_profile_enabled) {
+                    RecordPipelineQaProfile(qa_frame, gs_config_hash,
+                                            "geometry_spirv_module_create", module_start,
+                                            PipelineQaProfileNowNs());
+                }
                 shader.MarkDone();
 
                 AppendGSSPIRV(gs_cache, spirv, gs_config_hash);
@@ -235,12 +344,15 @@ std::optional<std::pair<u64, Shader* const>> ShaderDiskCache::UseFixedGeometrySh
     }
 }
 
-GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info) {
+GraphicsPipeline* ShaderDiskCache::GetPipeline(const PipelineInfo& info, bool* cache_hit) {
 
     u64 hash = info.Hash();
     u64 optimized_hash = info.state.OptimizedHash(parent.instance);
 
     auto [it, new_pipeline] = graphics_pipelines.try_emplace(optimized_hash);
+    if (cache_hit) {
+        *cache_hit = !new_pipeline;
+    }
     if (new_pipeline) {
         if (!parent.instance.UseGeometryShaders() ||
             parent.instance.IsFragmentShaderBarycentricSupported()) {
@@ -1456,7 +1568,7 @@ bool ShaderDiskCache::InitPLCache(const std::atomic_bool& stop_loading,
                 parent.instance, parent.renderpass_cache, info, *parent.driver_pipeline_cache,
                 *parent.pipeline_layout, shaders, &parent.pipeline_workers);
 
-            it_pl.value()->TryBuild(false);
+            it_pl.value()->TryBuild(false, parent.scheduler.QaProfileFrame());
 
             LOG_DEBUG(Render_Vulkan, "    built.");
 

@@ -214,6 +214,10 @@ bool SetCurrentDir(const std::string& directory);
 
 void SetUserPath(const std::string& path = "");
 
+// Returns false when any initialized user storage path resolves outside root.
+[[nodiscard]] bool AreUserPathsWithin(const std::string& root,
+                                      std::vector<UserPath>* outside_paths = nullptr);
+
 void SetCurrentRomPath(const std::string& path);
 
 // Returns a pointer to a string with a Citra data dir in the user's home

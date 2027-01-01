@@ -15,6 +15,11 @@
 #include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QImage>
+#include <QPainter>
+#include <QSaveFile>
 #include <QSettings>
 #include <QFileSystemWatcher>
 #include <QFutureWatcher>
@@ -541,9 +546,535 @@ GMainWindow::GMainWindow(Core::System& system_)
     physical_devices = GetVulkanPhysicalDevices();
 #endif
 
+#ifdef __linux__
+    if (!qEnvironmentVariable("AZAHAR_YW_QA_CONTROL").isEmpty()) {
+        const QString root = QDir::current().canonicalPath();
+        if (Settings::values.use_custom_storage.GetValue() ||
+            !FileUtil::AreUserPathsWithin(root.toStdString())) {
+            LOG_ERROR(Frontend, "QA storage isolation changed before game launch; refusing boot");
+            return;
+        }
+    }
+#endif
     if (!game_path.isEmpty()) {
         BootGame(game_path);
     }
+
+#ifdef __linux__
+    // Opt-in, local-only QA control. No changes to the legacy UDP memory RPC.
+    const QString qa_dir = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+    if (!qa_dir.isEmpty()) {
+        const QString root = QDir::current().canonicalPath();
+        const QString expected = root + QStringLiteral("/.yw-qa-control");
+        const QFileInfo control(qa_dir);
+        const QFileInfo user(root + QStringLiteral("/user"));
+        const auto unsafe_permissions = QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+                                        QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                        QFileDevice::WriteOther | QFileDevice::ExeOther;
+        const auto is_isolated = [root] {
+            return QFileInfo(QString::fromStdString(
+                       FileUtil::GetUserPath(FileUtil::UserPath::UserDir))).canonicalFilePath() ==
+                       root + QStringLiteral("/user") &&
+                   !Settings::values.use_custom_storage.GetValue() &&
+                   FileUtil::AreUserPathsWithin(root.toStdString());
+        };
+        if (!QFileInfo(root).fileName().startsWith(QStringLiteral("azahar-qa-live-")) ||
+            qa_dir != expected || control.canonicalFilePath() != expected ||
+            !control.isDir() || control.isSymLink() || (control.permissions() & unsafe_permissions) ||
+            !user.isDir() || user.isSymLink() || !is_isolated()) {
+            LOG_ERROR(Frontend, "Refusing QA control outside an isolated portable profile");
+        } else {
+            auto* timer = new QTimer(this);
+            timer->setInterval(100);
+            connect(timer, &QTimer::timeout, this, [this, timer, qa_dir, is_isolated, root] {
+                const QDir dir(qa_dir);
+                static const QRegularExpression valid_name(
+                    QStringLiteral("^[a-f0-9]{32}\\.request\\.json$"));
+                const auto requests = dir.entryList({QStringLiteral("*.request.json")},
+                                                    QDir::Files | QDir::NoSymLinks, QDir::Name);
+                for (const QString& name : requests) {
+                    if (!valid_name.match(name).hasMatch()) {
+                        continue;
+                    }
+                    const QString id = name.left(32);
+                    const QString request_path = dir.filePath(name);
+                    const QString claimed = dir.filePath(id + QStringLiteral(".claimed"));
+                    if (!QFile::rename(request_path, claimed)) {
+                        continue;
+                    }
+                    // Avoid reentering a command if a Qt operation spins a nested event loop.
+                    timer->stop();
+                    QFile request(claimed);
+                    QJsonObject result{{QStringLiteral("protocol"), 1},
+                                       {QStringLiteral("id"), id},
+                                       {QStringLiteral("ok"), false}};
+                    QString error;
+                    bool quit = false;
+                    QJsonParseError parse_error{};
+                    QJsonDocument document;
+                    if (request.open(QIODevice::ReadOnly) && request.size() <= 4096) {
+                        document = QJsonDocument::fromJson(request.read(4097), &parse_error);
+                    }
+                    request.close();
+                    const auto object = document.object();
+                    const QString command = object.value(QStringLiteral("command")).toString();
+                    const bool active = emulation_running && emu_thread;
+                    if (!document.isObject() || parse_error.error != QJsonParseError::NoError ||
+                        object.value(QStringLiteral("protocol")).toInt(-1) != 1 ||
+                        object.value(QStringLiteral("id")).toString() != id) {
+                        error = QStringLiteral("invalid request");
+                    } else if (!is_isolated()) {
+                        error = QStringLiteral("profile isolation no longer valid");
+                    } else if (command == QStringLiteral("status")) {
+                        result.insert(QStringLiteral("pid"),
+                                      static_cast<double>(QCoreApplication::applicationPid()));
+                        result.insert(QStringLiteral("active"), active);
+                        result.insert(QStringLiteral("input_pending"), system.qa_input.Pending());
+                        const QWidget* const qa_render_window =
+                            ui->action_Single_Window_Mode->isChecked()
+                                ? static_cast<const QWidget*>(this)
+                                : static_cast<const QWidget*>(render_window);
+                        result.insert(QStringLiteral("fullscreen_enabled"),
+                                      ui->action_Fullscreen->isChecked());
+                        result.insert(QStringLiteral("fullscreen_actual"),
+                                      qa_render_window->isFullScreen());
+                        result.insert(QStringLiteral("window_width"), qa_render_window->width());
+                        result.insert(QStringLiteral("window_height"), qa_render_window->height());
+                        const auto gpu_sample = system.qa_surface_cache.Read();
+                        if (active && gpu_sample.available) {
+                            const auto& c = gpu_sample.counters;
+                            const auto number = [](u64 n) {
+                                return QString::number(static_cast<qulonglong>(n));
+                            };
+                            result.insert(QStringLiteral("surface_cache"), QJsonObject{
+                                {QStringLiteral("generation"), number(gpu_sample.generation)},
+                                {QStringLiteral("frame"), number(gpu_sample.frame)},
+                                {QStringLiteral("new_surfaces"), number(c.new_surfaces)},
+                                {QStringLiteral("recycled_surfaces"), number(c.recycled_surfaces)},
+                                {QStringLiteral("custom_replacements"), number(c.custom_replacements)},
+                                {QStringLiteral("sentenced_surfaces"), number(c.sentenced_surfaces)},
+                                {QStringLiteral("gc_erased_surfaces"), number(c.gc_erased_surfaces)},
+                                {QStringLiteral("pending_surfaces"), number(c.pending_surfaces)},
+                                {QStringLiteral("peak_pending_surfaces"), number(c.peak_pending_surfaces)},
+                                {QStringLiteral("gc_passes"), number(c.gc_passes)},
+                                {QStringLiteral("gc_retained_in_use"), number(c.gc_retained_in_use)},
+                                {QStringLiteral("gc_retained_young"), number(c.gc_retained_young)},
+                                {QStringLiteral("match_hits"), number(c.match_hits)},
+                                {QStringLiteral("match_misses"), number(c.match_misses)},
+                                {QStringLiteral("gc_time_ns"), number(c.gc_time_ns)},
+                                {QStringLiteral("lookup_time_ns"), number(c.lookup_time_ns)}});
+                        }
+                        const auto frame = system.frame_limiter.GetFrameAdvanceState();
+                        const auto state = system.qa_state.Get();
+                        result.insert(QStringLiteral("paused"), active && frame.enabled);
+                        result.insert(QStringLiteral("frame_waiting"), active && frame.waiting_at_frame);
+                        result.insert(QStringLiteral("frame_boundary"),
+                                      QString::number(static_cast<qulonglong>(frame.boundary)));
+                        const auto movie_mode = movie.GetPlayMode();
+                        const QString movie_mode_name =
+                            movie_mode == Core::Movie::PlayMode::Recording ? QStringLiteral("recording") :
+                            movie_mode == Core::Movie::PlayMode::Playing ? QStringLiteral("playing") :
+                            movie_mode == Core::Movie::PlayMode::MovieFinished ? QStringLiteral("finished") :
+                            QStringLiteral("none");
+                        result.insert(QStringLiteral("movie"), QJsonObject{
+                            {QStringLiteral("mode"), movie_mode_name},
+                            {QStringLiteral("position"),
+                             QString::number(static_cast<qulonglong>(movie.GetCurrentInputIndex()))},
+                            {QStringLiteral("total"),
+                             QString::number(static_cast<qulonglong>(movie.GetTotalInputCount()))}});
+                        const char* phase = "idle";
+                        switch (state.phase) {
+                        case Core::QAStateRequest::Phase::Pending: phase = "pending"; break;
+                        case Core::QAStateRequest::Phase::Completed: phase = "completed"; break;
+                        case Core::QAStateRequest::Phase::Failed: phase = "failed"; break;
+                        default: break;
+                        }
+                        result.insert(QStringLiteral("state_request"), QJsonObject{
+                            {QStringLiteral("id"), QString::number(static_cast<qulonglong>(state.id))},
+                            {QStringLiteral("phase"), QString::fromLatin1(phase)},
+                            {QStringLiteral("slot"), static_cast<int>(state.slot)},
+                            {QStringLiteral("load"), state.load},
+                            {QStringLiteral("error"), QString::fromStdString(state.error)}});
+                        result.insert(QStringLiteral("title_id"), active
+                            ? QString::fromStdString(fmt::format("{:016X}", game_title_id))
+                            : QString{});
+                        result.insert(QStringLiteral("renderer"),
+                                      static_cast<int>(Settings::values.graphics_api.GetValue()));
+                        result.insert(QStringLiteral("resolution"),
+                                      static_cast<int>(Settings::values.resolution_factor.GetValue()));
+                        if (active && system.IsPoweredOn() &&
+                            state.phase != Core::QAStateRequest::Phase::Pending) {
+                            // Read the cached UI sample without resetting performance counters.
+                            const auto stats = system.GetLastPerfStats();
+                            result.insert(QStringLiteral("telemetry"), QJsonObject{
+                                {QStringLiteral("system_fps"), stats.system_fps},
+                                {QStringLiteral("game_fps"), stats.game_fps},
+                                {QStringLiteral("emulation_speed"), stats.emulation_speed},
+                                {QStringLiteral("system_processing_ms"), stats.time_vblank_interval * 1000},
+                                {QStringLiteral("hle_svc_ms"), stats.time_hle_svc * 1000},
+                                {QStringLiteral("hle_ipc_ms"), stats.time_hle_ipc * 1000},
+                                {QStringLiteral("gpu_processing_ms"), stats.time_gpu * 1000},
+                                {QStringLiteral("swap_ms"), stats.time_swap * 1000}});
+                        }
+                    } else if (QApplication::activeModalWidget() || bundle_operation_running ||
+                               game_shutdown_delayed) {
+                        error = QStringLiteral("frontend busy");
+                    } else if (system.qa_state.Pending()) {
+                        error = QStringLiteral("savestate operation pending");
+                    } else if (command == QStringLiteral("movie-record-start") ||
+                               command == QStringLiteral("movie-play-start")) {
+                        const QString requested_path = object.value(QStringLiteral("movie_path")).toString();
+                        const bool recording = command == QStringLiteral("movie-record-start");
+                        QFileInfo movie_info(requested_path);
+                        const QString movie_path = movie_info.isAbsolute()
+                                                       ? QDir::cleanPath(requested_path)
+                                                       : QDir::cleanPath(QDir(root).filePath(requested_path));
+                        const QFileInfo normalized_info(movie_path);
+                        const QString parent = QFileInfo(normalized_info.absolutePath()).canonicalFilePath();
+                        const QString root_prefix = root + QLatin1Char('/');
+                        const bool parent_is_private = (parent == root || parent.startsWith(root_prefix)) &&
+                                                       parent == QDir::cleanPath(normalized_info.absolutePath());
+                        const bool valid_extension = movie_path.endsWith(QStringLiteral(".ctm"), Qt::CaseInsensitive);
+                        if (!active || !system.IsPoweredOn()) {
+                            error = QStringLiteral("no active game");
+                        } else if (movie.GetPlayMode() != Core::Movie::PlayMode::None ||
+                                   movie_record_on_start || movie_playback_on_start) {
+                            error = QStringLiteral("movie operation already active");
+                        } else if (system.qa_input.Pending() || system.qa_state.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending QA operation");
+                        } else if (!valid_extension || !parent_is_private || parent.isEmpty() ||
+                                   !QFileInfo(parent).isDir() || normalized_info.isSymLink()) {
+                            error = QStringLiteral("movie path must be inside the isolated run and end in .ctm");
+                        } else if (recording && normalized_info.exists()) {
+                            error = QStringLiteral("refusing to overwrite an existing movie");
+                        } else if (!recording &&
+                                   (!normalized_info.isFile() || normalized_info.isSymLink())) {
+                            error = QStringLiteral("movie file is missing or unsafe");
+                        } else {
+                            const auto metadata = recording ? Core::Movie::MovieMetadata{} :
+                                movie.GetMovieMetadata(movie_path.toStdString());
+                            u64 current_program_id{};
+                            const auto loader_status = system.GetAppLoader().ReadProgramId(current_program_id);
+                            if (!recording &&
+                                (movie.ValidateMovie(movie_path.toStdString()) !=
+                                     Core::Movie::ValidationResult::OK ||
+                                 loader_status != Loader::ResultStatus::Success ||
+                                 metadata.program_id != current_program_id)) {
+                                error = QStringLiteral("movie validation or title ID mismatch");
+                            } else if (loader_status != Loader::ResultStatus::Success) {
+                                error = QStringLiteral("unable to identify active game title");
+                            } else {
+                                const bool was_running = emu_thread->IsRunning();
+                                const bool was_paused = system.frame_limiter.IsFrameAdvancing();
+                                if (was_running && !was_paused) {
+                                    OnPauseGame();
+                                }
+                                const auto deadline = std::chrono::steady_clock::now() +
+                                                      std::chrono::seconds(2);
+                                while (was_running &&
+                                       !system.frame_limiter.GetFrameAdvanceState().waiting_at_frame &&
+                                       std::chrono::steady_clock::now() < deadline) {
+                                    QThread::msleep(1);
+                                }
+                                if (was_running &&
+                                    !system.frame_limiter.GetFrameAdvanceState().waiting_at_frame) {
+                                    if (!was_paused) OnResumeGame(false);
+                                    error = QStringLiteral("could not reach a safe movie frame boundary");
+                                } else if (recording) {
+                                    movie.PrepareForRecording();
+                                    movie.StartRecording(movie_path.toStdString(), "Azahar QA");
+                                    qa_movie_control_active = true;
+                                    qa_movie_path = movie_path;
+                                    result.insert(QStringLiteral("started"), true);
+                                    if (was_running && !was_paused) OnResumeGame(false);
+                                } else {
+                                    movie.PrepareForPlayback(movie_path.toStdString());
+                                    movie.StartPlayback(movie_path.toStdString());
+                                    if (movie.GetPlayMode() != Core::Movie::PlayMode::Playing) {
+                                        error = QStringLiteral("movie playback did not start");
+                                    } else {
+                                        qa_movie_control_active = true;
+                                        qa_movie_path = movie_path;
+                                        result.insert(QStringLiteral("started"), true);
+                                    }
+                                    if (was_running && !was_paused) OnResumeGame(false);
+                                }
+                            }
+                        }
+                    } else if (command == QStringLiteral("movie-record-stop") ||
+                               command == QStringLiteral("movie-play-stop")) {
+                        const bool recording = command == QStringLiteral("movie-record-stop");
+                        const auto mode = movie.GetPlayMode();
+                        if ((recording && mode != Core::Movie::PlayMode::Recording) ||
+                            (!recording && mode != Core::Movie::PlayMode::Playing &&
+                             mode != Core::Movie::PlayMode::MovieFinished)) {
+                            error = QStringLiteral("movie is not in the requested mode");
+                        } else if (!active || !emu_thread) {
+                            error = QStringLiteral("no active emulation thread");
+                        } else {
+                            const bool was_running = emu_thread->IsRunning();
+                            const bool was_paused = system.frame_limiter.IsFrameAdvancing();
+                            if (was_running && !was_paused) {
+                                OnPauseGame();
+                            }
+                            if (was_running) {
+                                const auto deadline = std::chrono::steady_clock::now() +
+                                                      std::chrono::seconds(2);
+                                while (!system.frame_limiter.GetFrameAdvanceState().waiting_at_frame &&
+                                       std::chrono::steady_clock::now() < deadline) {
+                                    QThread::msleep(1);
+                                }
+                                if (!system.frame_limiter.GetFrameAdvanceState().waiting_at_frame) {
+                                    if (!was_paused) OnResumeGame(false);
+                                    error = QStringLiteral("could not reach a safe movie frame boundary");
+                                }
+                            }
+                            if (error.isEmpty()) {
+                                const QString saved_path = qa_movie_path;
+                                movie.Shutdown();
+                                qa_movie_control_active = false;
+                                qa_movie_path.clear();
+                                if (recording && movie.ValidateMovie(saved_path.toStdString()) !=
+                                                     Core::Movie::ValidationResult::OK) {
+                                    error = QStringLiteral("saved movie failed validation");
+                                } else {
+                                    result.insert(QStringLiteral("stopped"), true);
+                                    result.insert(QStringLiteral("mode"), recording
+                                                       ? QStringLiteral("recording")
+                                                       : QStringLiteral("playing"));
+                                    result.insert(QStringLiteral("movie_path"), saved_path);
+                                }
+                                if (was_running && !was_paused) {
+                                    OnResumeGame(false);
+                                }
+                            }
+                        }
+                    } else if (command == QStringLiteral("quit") ||
+                               command == QStringLiteral("stop")) {
+                        if (movie.GetPlayMode() != Core::Movie::PlayMode::None) {
+                            error = QStringLiteral("close movie manually before stopping");
+                        } else if (active && system.GetVideoDumper() &&
+                                   system.GetVideoDumper()->IsDumping()) {
+                            error = QStringLiteral("video dumping active");
+                        } else {
+                            if (active) {
+                                OnStopGame();
+                            }
+                            quit = command == QStringLiteral("quit");
+                        }
+                    } else if (!active || !system.IsPoweredOn()) {
+                        error = QStringLiteral("no active game");
+                    } else if (movie.GetPlayMode() != Core::Movie::PlayMode::None &&
+                               !(movie.GetPlayMode() == Core::Movie::PlayMode::Recording &&
+                                 (command == QStringLiteral("input") ||
+                                  command == QStringLiteral("input-release") ||
+                                  command == QStringLiteral("screenshot")))) {
+                        error = QStringLiteral("command unavailable during movie playback/recording");
+                    } else if (command == QStringLiteral("state-save") ||
+                               command == QStringLiteral("state-load")) {
+                        const int slot = object.value(QStringLiteral("slot")).toInt(-1);
+                        if (slot < 1 || slot >= static_cast<int>(Core::SaveStateSlotCount)) {
+                            error = QStringLiteral("QA savestate slot must be 1..10");
+                        } else if (system.frame_limiter.IsFrameAdvancing() || !emu_thread->IsRunning()) {
+                            error = QStringLiteral("resume emulation before savestate operation");
+                        } else if (system.qa_input.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending input or capture to finish");
+                        } else if (const auto id = system.QueueQAState(
+                                       command == QStringLiteral("state-load"),
+                                       static_cast<u32>(slot))) {
+                            result.insert(QStringLiteral("queued"), true);
+                            result.insert(QStringLiteral("state_id"),
+                                          QString::number(static_cast<qulonglong>(*id)));
+                        } else {
+                            error = QStringLiteral("unable to queue savestate");
+                        }
+                    } else if (command == QStringLiteral("fullscreen-set")) {
+                        const QJsonValue enabled_value = object.value(QStringLiteral("enabled"));
+                        if (!enabled_value.isBool()) {
+                            error = QStringLiteral("fullscreen enabled must be a boolean");
+                        } else if (!active || !system.IsPoweredOn()) {
+                            error = QStringLiteral("no active game");
+                        } else if (system.qa_input.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending input or capture to finish");
+                        } else {
+                            const bool enabled = enabled_value.toBool();
+                            if (ui->action_Fullscreen->isChecked() != enabled) {
+                                ui->action_Fullscreen->setChecked(enabled);
+                                enabled ? ShowFullscreen() : HideFullscreen();
+                            }
+                            result.insert(QStringLiteral("requested"), enabled);
+                            result.insert(QStringLiteral("fullscreen_actual"),
+                                          (ui->action_Single_Window_Mode->isChecked()
+                                               ? static_cast<QWidget*>(this)
+                                               : render_window)
+                                              ->isFullScreen());
+                        }
+                    } else if (command == QStringLiteral("boot-home-menu")) {
+                        const int region = object.value(QStringLiteral("region")).toInt(-1);
+                        if (region < 0 || region >= static_cast<int>(Core::NUM_SYSTEM_TITLE_REGIONS)) {
+                            error = QStringLiteral("invalid HOME Menu region");
+                        } else if (system.qa_input.Pending() ||
+                                   system.GPU().Renderer().IsScreenshotPending()) {
+                            error = QStringLiteral("wait for pending input or capture to finish");
+                        } else {
+                            const auto home_menu_path = Core::GetHomeMenuNcchPath(
+                                static_cast<u32>(region));
+                            if (home_menu_path.empty() || !FileUtil::Exists(home_menu_path)) {
+                                error = QStringLiteral("HOME Menu content is unavailable for region");
+                            } else {
+                                OnMenuBootHomeMenu(static_cast<u32>(region));
+                                result.insert(QStringLiteral("started"), true);
+                                result.insert(QStringLiteral("region"), region);
+                                result.insert(QStringLiteral("title_id"),
+                                              QString::fromStdString(fmt::format(
+                                                  "{:016X}", Core::GetHomeMenuTitleId(
+                                                                 static_cast<u32>(region)))));
+                            }
+                        }
+                    } else if (command == QStringLiteral("screenshot")) {
+                        const QString screen = object.value(QStringLiteral("screen")).toString();
+                        const int scale = object.value(QStringLiteral("scale")).toInt(-1);
+                        auto& renderer = system.GPU().Renderer();
+                        if ((screen != QStringLiteral("top") &&
+                             screen != QStringLiteral("bottom") &&
+                             screen != QStringLiteral("both")) ||
+                            scale < 1 || scale > 3) {
+                            error = QStringLiteral("invalid capture screen or scale");
+                        } else if (Settings::values.graphics_api.GetValue() ==
+                                   Settings::GraphicsAPI::Software) {
+                            error = QStringLiteral("capture requires OpenGL or Vulkan");
+                        } else if (Settings::values.render_3d.GetValue() !=
+                                   Settings::StereoRenderOption::Off) {
+                            error = QStringLiteral("disable stereoscopic rendering for QA capture");
+                        } else if (system.frame_limiter.IsFrameAdvancing() || !emu_thread->IsRunning()) {
+                            error = QStringLiteral("resume emulation before capturing");
+                        } else if (renderer.IsScreenshotPending()) {
+                            error = QStringLiteral("screenshot already pending");
+                        } else {
+                            // Fixed native screen coordinates, independent of desktop layout.
+                            const bool top = screen != QStringLiteral("bottom");
+                            const bool bottom = screen != QStringLiteral("top");
+                            const u32 width = (top ? 400 : 320) * static_cast<u32>(scale);
+                            const u32 height = (top && bottom ? 480 : 240) *
+                                               static_cast<u32>(scale);
+                            const u32 offset = (top && bottom ? 40 : 0) * static_cast<u32>(scale);
+                            const u32 bottom_y = (top && bottom ? 240 : 0) * static_cast<u32>(scale);
+                            const Layout::FramebufferLayout layout{
+                                width, height, top, bottom,
+                                {0, 0, 400u * scale, 240u * scale},
+                                {offset, bottom_y, offset + 320u * scale,
+                                 bottom_y + 240u * scale}};
+                            auto image = std::make_shared<QImage>(
+                                static_cast<int>(width), static_cast<int>(height), QImage::Format_RGB32);
+                            if (image->isNull()) {
+                                error = QStringLiteral("capture allocation failed");
+                            } else {
+                                const QString name = id + QStringLiteral(".capture.png");
+                                const QString path = dir.filePath(name);
+                                const QString failure = dir.filePath(id + QStringLiteral(".capture-error"));
+                                // Own the buffer via the callback; never access frontend widgets
+                                // from the rendering thread. Publish only a complete PNG.
+                                renderer.RequestScreenshot(
+                                    image->bits(),
+                                    [image, path, failure, top, bottom, scale](bool invert_y) {
+                                        QImage output = GetMirroredImage(*image, false, invert_y);
+                                        if (top && bottom) {
+                                            QPainter painter(&output);
+                                            painter.fillRect(0, 240 * scale, 40 * scale,
+                                                             240 * scale, Qt::black);
+                                            painter.fillRect(360 * scale, 240 * scale, 40 * scale,
+                                                             240 * scale, Qt::black);
+                                        }
+                                        QSaveFile file(path);
+                                        if (!file.open(QIODevice::WriteOnly) ||
+                                            !output.save(&file, "PNG") || !file.commit()) {
+                                            QSaveFile marker(failure);
+                                            if (marker.open(QIODevice::WriteOnly)) {
+                                                marker.write("PNG capture failed");
+                                                marker.commit();
+                                            }
+                                        }
+                                    }, layout);
+                                result.insert(QStringLiteral("queued"), true);
+                                result.insert(QStringLiteral("capture"), name);
+                                result.insert(QStringLiteral("width"), static_cast<int>(width));
+                                result.insert(QStringLiteral("height"), static_cast<int>(height));
+                            }
+                        }
+                    } else if (command == QStringLiteral("input-release")) {
+                        system.qa_input.Release();
+                    } else if (command == QStringLiteral("input")) {
+                        const int buttons = object.value(QStringLiteral("buttons")).toInt(-1);
+                        const int x = object.value(QStringLiteral("circle_x")).toInt(-1000);
+                        const int y = object.value(QStringLiteral("circle_y")).toInt(-1000);
+                        const int tx = object.value(QStringLiteral("touch_x")).toInt(-1);
+                        const int ty = object.value(QStringLiteral("touch_y")).toInt(-1);
+                        const auto touch = object.value(QStringLiteral("touch"));
+                        const int polls = object.value(QStringLiteral("polls")).toInt(-1);
+                        if (Settings::values.use_artic_base_controller.GetValue()) {
+                            error = QStringLiteral("QA input unavailable with Artic controller");
+                        } else if (buttons < 0 || buttons > 0xFFF || x < -154 || x > 154 ||
+                                   y < -154 || y > 154 || tx < 0 || tx >= 320 || ty < 0 ||
+                                   ty >= 240 || !touch.isBool() || polls < 1 ||
+                                   polls > static_cast<int>(Core::QAInput::MaxPolls)) {
+                            error = QStringLiteral("invalid input sample");
+                        } else if (!system.qa_input.Set(
+                                       {static_cast<u32>(buttons), static_cast<s16>(x),
+                                        static_cast<s16>(y), static_cast<u16>(tx),
+                                        static_cast<u16>(ty), touch.toBool()},
+                                       static_cast<u32>(polls))) {
+                            error = QStringLiteral("invalid circle position or input already pending");
+                        } else {
+                            result.insert(QStringLiteral("queued"), true);
+                        }
+                    } else if (command == QStringLiteral("pause")) {
+                        if (!system.frame_limiter.IsFrameAdvancing()) {
+                            OnPauseGame();
+                        }
+                    } else if (command == QStringLiteral("resume")) {
+                        if (system.frame_limiter.IsFrameAdvancing()) {
+                            OnResumeGame(false);
+                        }
+                    } else if (command == QStringLiteral("advance")) {
+                        const auto frame = system.frame_limiter.GetFrameAdvanceState();
+                        if (!frame.enabled || !frame.waiting_at_frame ||
+                            !system.frame_limiter.TryAdvanceAtFrame(frame.boundary)) {
+                            error = QStringLiteral("wait for a confirmed paused frame boundary");
+                        } else {
+                            result.insert(QStringLiteral("queued"), true);
+                            result.insert(QStringLiteral("frame_boundary"),
+                                          QString::number(static_cast<qulonglong>(frame.boundary)));
+                        }
+                    } else {
+                        error = QStringLiteral("unknown command");
+                    }
+                    result.insert(QStringLiteral("ok"), error.isEmpty());
+                    if (!error.isEmpty()) {
+                        result.insert(QStringLiteral("error"), error);
+                    }
+                    QSaveFile reply(dir.filePath(id + QStringLiteral(".response.json")));
+                    const QByteArray bytes = QJsonDocument(result).toJson(QJsonDocument::Compact);
+                    if (!reply.open(QIODevice::WriteOnly) || reply.write(bytes) != bytes.size() ||
+                        !reply.commit()) {
+                        LOG_ERROR(Frontend, "Failed to write QA control reply");
+                    }
+                    QFile::remove(claimed);
+                    if (quit) {
+                        QTimer::singleShot(0, this, [this] { close(); });
+                    } else {
+                        timer->start();
+                    }
+                    break;
+                }
+            });
+            timer->start();
+            LOG_INFO(Frontend, "Local QA control enabled");
+        }
+    }
+#endif
 }
 
 GMainWindow::~GMainWindow() {
@@ -2034,12 +2565,47 @@ void GMainWindow::BootGame(const QString& filename) {
     // Set everything up
     if (movie_record_on_start) {
         movie.StartRecording(movie_record_path.toStdString(), movie_record_author.toStdString());
+        const QString qa_control = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+        const QString root = QDir::current().canonicalPath();
+        const QString expected_control = root + QStringLiteral("/.yw-qa-control");
+        const QFileInfo control_info(qa_control);
+        const QFileInfo movie_info(movie_record_path);
+        const QString movie_parent =
+            QFileInfo(movie_info.absolutePath()).canonicalFilePath();
+        if (movie.GetPlayMode() == Core::Movie::PlayMode::Recording &&
+            qa_control == expected_control && control_info.isDir() &&
+            !control_info.isSymLink() && movie_parent == root &&
+            !movie_info.exists() && !movie_info.isSymLink() &&
+            movie_record_path.endsWith(QStringLiteral(".ctm"), Qt::CaseInsensitive)) {
+            // azaharctl can stop startup recordings through the same private API as
+            // recordings started after boot. Keep the validated path before the CLI
+            // startup arguments are cleared below.
+            qa_movie_path = QDir::cleanPath(movie_info.absoluteFilePath());
+            qa_movie_control_active = true;
+        }
         movie_record_on_start = false;
         movie_record_path.clear();
         movie_record_author.clear();
     }
     if (movie_playback_on_start) {
         movie.StartPlayback(movie_playback_path.toStdString());
+        if (movie.GetPlayMode() == Core::Movie::PlayMode::Playing) {
+            const QString qa_control = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+            const QString root = QDir::current().canonicalPath();
+            const QString expected_control = root + QStringLiteral("/.yw-qa-control");
+            const QFileInfo control_info(qa_control);
+            const QFileInfo movie_info(movie_playback_path);
+            const QString movie_parent = QFileInfo(movie_info.absolutePath()).canonicalFilePath();
+            if (qa_control == expected_control && control_info.isDir() &&
+                !control_info.isSymLink() && movie_parent == root && movie_info.isFile() &&
+                !movie_info.isSymLink() &&
+                movie_playback_path.endsWith(QStringLiteral(".ctm"), Qt::CaseInsensitive)) {
+                // Keep CLI startup playback under the same modal-free completion path as
+                // azaharctl-started playback, so status, screenshots and quit remain usable.
+                qa_movie_path = QDir::cleanPath(movie_info.absoluteFilePath());
+                qa_movie_control_active = true;
+            }
+        }
         movie_playback_on_start = false;
         movie_playback_path.clear();
     }
@@ -5055,6 +5621,18 @@ void GMainWindow::OpenPerGameConfiguration(u64 title_id, const QString& file_nam
 
 void GMainWindow::OnMoviePlaybackCompleted() {
     OnPauseGame();
+    if (qa_movie_control_active) {
+        return;
+    }
+    if (QCoreApplication::arguments().contains(QStringLiteral("--qa-exit-after-movie"))) {
+        // The movie callback is delivered via BlockingQueuedConnection from the emulation thread.
+        // Defer shutdown until this slot returns, otherwise waiting for that thread deadlocks.
+        QTimer::singleShot(0, this, [this] {
+            ShutdownGame();
+            close();
+        });
+        return;
+    }
     QMessageBox::information(this, tr("Playback Completed"), tr("Movie playback completed."));
 }
 
@@ -5550,6 +6128,48 @@ int LaunchQtFrontend(int argc, char* argv[]) {
     const bool nvidia_wayland_gl_workaround = ConfigureNvidiaWaylandOpenGL(argc, argv);
 #endif
     QApplication app(argc, argv);
+#ifdef __linux__
+    const QString qa_control = qEnvironmentVariable("AZAHAR_YW_QA_CONTROL");
+    if (!qa_control.isEmpty()) {
+        const QString root = QDir::current().canonicalPath();
+        const QString expected_control = root + QStringLiteral("/.yw-qa-control");
+        const QString user_path = root + QStringLiteral("/user");
+        const QFileInfo root_info(root);
+        const QFileInfo control_info(qa_control);
+        const QFileInfo user_info(user_path);
+        const auto unsafe_permissions = QFileDevice::ReadGroup | QFileDevice::WriteGroup |
+                                        QFileDevice::ExeGroup | QFileDevice::ReadOther |
+                                        QFileDevice::WriteOther | QFileDevice::ExeOther;
+        bool valid = root_info.fileName().startsWith(QStringLiteral("azahar-qa-live-")) &&
+                     qa_control == expected_control && control_info.isDir() &&
+                     !control_info.isSymLink() &&
+                     !(control_info.permissions() & unsafe_permissions) && user_info.isDir() &&
+                     !user_info.isSymLink();
+
+        if (valid) {
+            FileUtil::SetUserPath(user_path.toStdString());
+            valid = QFileInfo(QString::fromStdString(
+                                  FileUtil::GetUserPath(FileUtil::UserPath::UserDir)))
+                         .canonicalFilePath() == user_path &&
+                    FileUtil::AreUserPathsWithin(root.toStdString());
+        }
+
+        if (valid) {
+            QSettings qa_settings(user_path + QStringLiteral("/config/qt-config.ini"),
+                                  QSettings::IniFormat);
+            qa_settings.beginGroup(QStringLiteral("Data Storage"));
+            const bool custom_storage =
+                qa_settings.value(QStringLiteral("use_custom_storage"), false).toBool();
+            qa_settings.endGroup();
+            valid = qa_settings.status() == QSettings::NoError && !custom_storage;
+        }
+
+        if (!valid) {
+            qCritical().noquote() << "QA storage isolation rejected before frontend startup";
+            return 1;
+        }
+    }
+#endif
 #if defined(__linux__) && defined(ENABLE_OPENGL)
     if (nvidia_wayland_gl_workaround) {
         qInfo("Azahar: enabled NVIDIA Wayland OpenGL compatibility (QPA: %s)",
