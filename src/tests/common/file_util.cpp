@@ -63,38 +63,39 @@ TEST_CASE("SetUserPath rebuilds all paths and detects escaped storage", "[common
 
     FileUtil::SetUserPath(profile_a.string());
     REQUIRE(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) ==
-            (profile_a / "config").string() + "/");
+            (profile_a / "config").generic_string() + "/");
 
     FileUtil::SetUserPath(profile_b.string());
-    CHECK(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) == profile_b.string() + "/");
+    CHECK(FileUtil::GetUserPath(FileUtil::UserPath::UserDir) ==
+          profile_b.generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) ==
-          (profile_b / "config").string() + "/");
+          (profile_b / "config").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::CacheDir) ==
-          (profile_b / "cache").string() + "/");
+          (profile_b / "cache").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::CheatsDir) ==
-          (profile_b / "cheats").string() + "/");
+          (profile_b / "cheats").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::DLLDir) ==
-          (profile_b / "external_dlls").string() + "/");
+          (profile_b / "external_dlls").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::DumpDir) ==
-          (profile_b / "dump").string() + "/");
+          (profile_b / "dump").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::IconsDir) ==
-          (profile_b / "icons").string() + "/");
+          (profile_b / "icons").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::LoadDir) ==
-          (profile_b / "load").string() + "/");
+          (profile_b / "load").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::SDMCDir) ==
-          (profile_b / "sdmc").string() + "/");
+          (profile_b / "sdmc").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::NANDDir) ==
-          (profile_b / "nand").string() + "/");
+          (profile_b / "nand").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::SysDataDir) ==
-          (profile_b / "sysdata").string() + "/");
+          (profile_b / "sysdata").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::LogDir) ==
-          (profile_b / "log").string() + "/");
+          (profile_b / "log").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::StatesDir) ==
-          (profile_b / "states").string() + "/");
+          (profile_b / "states").generic_string() + "/");
     CHECK(FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir) ==
-          (profile_b / "shaders").string() + "/");
+          (profile_b / "shaders").generic_string() + "/");
     CHECK(FileUtil::GetDefaultUserPath(FileUtil::UserPath::ConfigDir) ==
-          (profile_b / "config").string() + "/");
+          (profile_b / "config").generic_string() + "/");
     CHECK(FileUtil::AreUserPathsWithin(profile_b.string()));
 
     FileUtil::UpdateUserPath(FileUtil::UserPath::NANDDir, external.string());

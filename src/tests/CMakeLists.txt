@@ -2,7 +2,6 @@ add_executable(tests
     common/bit_field.cpp
     common/file_util.cpp
     common/tar_header.cpp
-    citra_cli.cpp
     common/yw_update_version.cpp
     common/android_game_config.cpp
     common/param_package.cpp
@@ -80,7 +79,11 @@ if (BSD STREQUAL "NetBSD")
     disable_pax_mprotect(tests)
 endif()
 
-target_link_libraries(tests PRIVATE citra_cli citra_common citra_core video_core audio_core input_common)
+target_link_libraries(tests PRIVATE citra_common citra_core video_core audio_core input_common)
+if (ENABLE_QT)
+    target_sources(tests PRIVATE citra_cli.cpp)
+    target_link_libraries(tests PRIVATE citra_cli)
+endif()
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} catch2 cryptopp nihstro-headers Threads::Threads)
 
 if (ENABLE_LIBRETRO)
